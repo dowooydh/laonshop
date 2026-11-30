@@ -4,7 +4,7 @@
 import { Button, Input } from "@/lib/ui";
 import { useCallback, useState } from "react";
 
-const POSTCODE_SRC = "https://t1.daumcdn.net/mapjsapi/bundle/postcode/prod/postcode.v2.js";
+const POSTCODE_SRC = "https://t1.kakaocdn.net/mapjsapi/bundle/postcode/prod/postcode.v2.js";
 
 type DaumPostcodeData = {
   zonecode: string;
