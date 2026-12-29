@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
+import { checkCardReservations } from "./card-reservations-qa.mjs";
 const require = createRequire(import.meta.url);
 const statePath = process.env.QA_STATE_FILE;
 assert.ok(statePath, "QA_STATE_FILE required");
@@ -126,6 +127,16 @@ try {
     try { assert.equal((await getCommerceReadiness()).ready, false); assert.equal((await getProductReviews(f.productId)).available, false); }
     finally { await db.$executeRawUnsafe('ALTER TABLE "ShopShipmentEvent" ENABLE TRIGGER laonshop_shipment_event_immutable'); }
   });
+  // Require the reservation suite before publishing the fixed storefront evidence.
+  try {
+    await checkCardReservations(db, f.users.buyer);
+  } catch (error) {
+    // Only a fixture line number may leave the sandbox. Do not log orders, headers or keys.
+    const line = Number(error.stack?.match(/card-reservations-qa\.mjs:(\d+)/)?.[1]);
+    process.exitCode = line > 0 && line < 240 ? line : 240;
+    await db.$disconnect(); await applicationDb.$disconnect();
+    process.exit(process.exitCode);
+  }
   const resultPath = `${process.env.QA_OUTPUT_DIR || `${process.cwd()}/tests/reports/2026-11-04-shop-upgrade`}/database-results.json`;
   writeFileSync(resultPath, JSON.stringify({ status: "PASS", count: result.length, checks: result }, null, 2));
   console.log(JSON.stringify({ status: "PASS", count: result.length, resultPath }));
