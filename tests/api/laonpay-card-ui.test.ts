@@ -66,6 +66,8 @@ test("일반 카드 복귀 시 기본 POST는 상태 조회이며, 미확정 주
   const actions = readFileSync("app/order/[id]/card-order-actions.tsx", "utf8");
   assert.match(page, /const cardOrder = isLaonpayCardOrder\(order.id\)/);
   assert.match(page, /const retryable = !cardOrder && !processing/);
+  assert.match(page, /!cardOrder && billingRefreshNotice &&/);
+  assert.match(page, /!cardOrder && billingCancelRefreshMessage &&/);
   assert.match(page, /if \(!cardOrder && .*order\.pgTrno\)/);
   assert.match(page, /autoRefresh=\{laonpay === "1"\}/);
   assert.match(page, /cardRefresh === "READY" \|\| cardRefresh === "NOT_CREATED"/);

@@ -129,7 +129,7 @@ export default async function OrderResultPage({
     (cardRefresh === "READY" || cardRefresh === "NOT_CREATED") && isLaonpayCardEnabled();
   const processing = order.status === "PENDING" && (cardOrder || isPaymentProcessingMarker(order.approvalNo));
   const billingProcessing =
-    order.status === "PENDING" &&
+    !cardOrder && order.status === "PENDING" &&
     order.approvalNo === LAONPAY_BILLING_PROCESSING_MARKER;
   const retryable = !cardOrder && !processing && (order.status === "PENDING" || order.status === "FAILED");
   const billingCancelRequestInProgress =
@@ -286,7 +286,7 @@ export default async function OrderResultPage({
         </div>
       )}
 
-      {billingRefreshNotice && (
+      {!cardOrder && billingRefreshNotice && (
         <BillingOrderNotice
           message={billingRefreshNotice.message}
           alert={billingRefreshNotice.alert}
@@ -303,7 +303,7 @@ export default async function OrderResultPage({
         </p>
       )}
 
-      {billingCancelRefreshMessage && (
+      {!cardOrder && billingCancelRefreshMessage && (
         <BillingOrderNotice
           message={billingCancelRefreshMessage.message}
           alert={billingCancelRefreshMessage.role === "alert"}
