@@ -1,5 +1,5 @@
 "use server";
-// 주문 생성 + KSPAY 인증결제창 호출. 가격은 서버에서 상품 재조회로 신뢰(위변조 차단).
+// 주문 생성 + 결제창 연결. 가격은 서버에서 상품 재조회로 신뢰(위변조 차단).
 import { randomUUID } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db";
@@ -15,6 +15,8 @@ import {
   MANUAL_PAYMENT_DISABLED_MESSAGE,
   ONECLICK_PAYMENT_DISABLED_MESSAGE,
 } from "@/lib/billing";
+import { isLaonpayCardConfigured, isLaonpayCardEnabled } from "@/lib/laonpay/card-client";
+import { cardCheckoutDestination, matchesCardCart, pendingCardForCart } from "@/lib/laonpay/card-order";
 import { createLaonpayBillingClient } from "@/lib/laonpay/billing-client";
 import {
   createManualPaymentDemoApproval,
@@ -36,7 +38,9 @@ import {
 import {
   acquireTransactionLock,
   createIdempotentMoid,
+  isLaonpayCardOrder,
   isPaymentProcessingMarker,
+  LAONPAY_CARD_PROCESSING_MARKER,
   LAONPAY_BILLING_PROCESSING_MARKER,
   lockAndValidateInventory,
   PAYMENT_PROCESSING_MARKER,
@@ -133,7 +137,7 @@ const schema = z.object({
 export type CheckoutInput = z.input<typeof schema>;
 export type CheckoutResult =
   | { ok: true; formAction: string; formFields: Record<string, string> }
-  | { ok: true; redirect: string }
+  | { ok: true; redirect: string; cardOrderId?: string }
   | { ok: false; error: string; recoveryOrderId?: string };
 
 export type CheckoutRecoveryResult =
@@ -436,6 +440,10 @@ export async function createOrderAction(input: CheckoutInput): Promise<CheckoutR
   const parsed = schema.safeParse(input);
   if (!parsed.success) return { ok: false, error: parsed.error.issues[0]?.message ?? "입력값을 확인해 주세요." };
   const d = parsed.data;
+  const useLaonpayCard = d.method === "card" && isLaonpayCardEnabled();
+  if (useLaonpayCard && !isLaonpayCardConfigured()) {
+    return { ok: false, error: "카드결제 연결을 확인할 수 없습니다. 잠시 후 다시 시도해 주세요." };
+  }
   const manualPaymentMode = resolveManualPaymentMode(
     user.email,
     isKspayRestLiveEnabled(),
@@ -474,6 +482,7 @@ export async function createOrderAction(input: CheckoutInput): Promise<CheckoutR
   // 동일 사용자·동일 체크아웃 요청은 같은 moid를 사용한다. DB advisory lock으로 다중 탭과
   // 네트워크 재전송을 직렬화하고, 상품 행 잠금 안에서 재고 확인과 주문 생성을 원자화한다.
   const prepared = await prisma.$transaction(async (tx) => {
+    await acquireTransactionLock(tx, `card-checkout-user:${user.id}`);
     const billingIntegrationAccount = isBillingIntegrationAccount(user.email);
     if (billingIntegrationAccount) {
       // 등록카드 결과가 불명확한 동안 결제수단/카트 nonce를 바꿔 새 주문을 만드는
@@ -520,8 +529,25 @@ export async function createOrderAction(input: CheckoutInput): Promise<CheckoutR
     }
     const existing = await tx.shopOrder.findUnique({ where: { moid }, include: { items: true } });
 
+    // 동일한 카드 주문은 원래 홀빅 링크로만 돌아간다. 전환 전 주문을 새 PG로 바꾸지 않는다.
+    if (existing && existing.userId !== user.id) {
+      return { ok: false as const, error: "주문 요청을 처리할 수 없습니다." };
+    }
+    if (existing && (isLaonpayCardOrder(existing.id) || useLaonpayCard)) {
+      if (
+        !useLaonpayCard || !isLaonpayCardOrder(existing.id) || existing.status !== "PENDING" ||
+        !matchesCardCart(existing.items, d.items) || existing.receiverName !== d.receiverName ||
+        existing.receiverPhone !== d.receiverPhone || existing.address !== fullAddress
+      ) {
+        return { ok: false as const, error: "기존 카드 주문의 상태를 확인해 주세요.", recoveryOrderId: existing.id };
+      }
+      return { ok: true as const, order: existing, resumeCard: true as const };
+    }
+    const pendingCard = await pendingCardForCart(tx, user.id, existing?.items ?? d.items);
+    if (pendingCard) {
+      return { ok: false as const, error: "같은 상품의 카드결제가 진행 중입니다. 기존 주문을 확인해 주세요.", recoveryOrderId: pendingCard };
+    }
     if (existing) {
-      if (existing.userId !== user.id) return { ok: false as const, error: "주문 요청을 처리할 수 없습니다." };
       if (existing.status === "PAID") return { ok: true as const, order: existing };
       if (existing.status === "CANCELED" || existing.status === "CANCEL_REQUESTED") {
         return { ok: false as const, error: "이미 처리된 주문입니다. 주문내역을 확인해 주세요." };
@@ -638,8 +664,12 @@ export async function createOrderAction(input: CheckoutInput): Promise<CheckoutR
 
     const inventory = await lockAndValidateInventory(tx, d.items);
     if (!inventory.ok) return inventory;
+    if (useLaonpayCard && (inventory.total < 1_000 || inventory.total > 2_147_483_647)) {
+      return { ok: false as const, error: "카드 결제 가능 금액을 확인해 주세요. 최소 결제 금액은 1,000원입니다." };
+    }
     const order = await tx.shopOrder.create({
       data: {
+        ...(useLaonpayCard ? { id: `lh${randomUUID()}`, approvalNo: LAONPAY_CARD_PROCESSING_MARKER } : {}),
         userId: user.id,
         status: "PENDING",
         totalAmount: inventory.total,
@@ -686,6 +716,10 @@ export async function createOrderAction(input: CheckoutInput): Promise<CheckoutR
     };
   }
   const order = prepared.order;
+  if (isLaonpayCardOrder(order.id)) {
+    const mode = "resumeCard" in prepared ? "CONTINUE" : "CREATE";
+    return { ok: true, redirect: await cardCheckoutDestination(order.id, user.id, mode), cardOrderId: order.id };
+  }
   if (order.status === "PAID") return { ok: true, redirect: `/order/${order.id}?receipt=1` };
   const goodsName = orderGoodsName(order.items);
 

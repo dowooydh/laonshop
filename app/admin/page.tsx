@@ -68,7 +68,7 @@ export default async function AdminPage({ searchParams }: AdminPageProps) {
           <p className="font-mono text-step--1 uppercase tracking-[0.24em] text-accent-cyan">Payment Review</p>
           <h1 className="font-display text-step-3 font-bold tracking-tight text-fg">결제 확인 센터</h1>
           <p className="max-w-2xl text-step-0 text-fg-muted">
-            자동 확정되지 않은 결제만 표시합니다. KSTA에서 주문번호·금액·승인 상태를 대조한 뒤 처리하세요.
+            자동 확정되지 않은 KSPAY 결제만 표시합니다. KSTA에서 주문번호·금액·승인 상태를 대조한 뒤 처리하세요. 홀빅 인증결제는 라온페이에서 확인해 주세요.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">

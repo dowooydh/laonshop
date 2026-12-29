@@ -312,16 +312,11 @@ function validateHostedUrl(
   }
 }
 
-export function createLaonpayBillingClient(
-  injectedEnv?: LaonpayBillingEnv,
+// 두 수단은 동일한 서명 규약·응답 제한만 공유한다. 기능 허용 여부는 각 클라이언트가 결정한다.
+export function signedPartnerTransport(
+  config: BillingClientConfig | null,
   dependencies: RequestDependencies = {},
 ) {
-  const env = injectedEnv ?? envSnapshot();
-  // Client 자체는 기존 resource의 signed GET 대사를 위해 feature kill switch가
-  // 내려간 뒤에도 schema+partner 설정이 준비돼 있으면 생성할 수 있다. 신규 POST
-  // 허용 여부는 각 Server Action의 feature 정책에서 별도로 막는다.
-  const readiness = getLaonpayBillingReconciliationReadiness(injectedEnv);
-  const config = readiness.ready ? loadConfig(env) : null;
   const fetchImpl = dependencies.fetchImpl ?? fetch;
   const now = dependencies.now ?? Date.now;
   const nonce = dependencies.nonce ?? randomUUID;
@@ -394,6 +389,25 @@ export function createLaonpayBillingClient(
     }
   }
 
+  return request;
+}
+
+export function cardPartnerConfig() {
+  if (process.env.VERCEL_ENV !== "production") return null;
+  return loadConfig({ ...envSnapshot(), LAONPAY_BILLING_API_BASE: LAONPAY_SELLER_ORIGIN });
+}
+
+export function createLaonpayBillingClient(
+  injectedEnv?: LaonpayBillingEnv,
+  dependencies: RequestDependencies = {},
+) {
+  const env = injectedEnv ?? envSnapshot();
+  // Client 자체는 기존 resource의 signed GET 대사를 위해 feature kill switch가
+  // 내려간 뒤에도 schema+partner 설정이 준비돼 있으면 생성할 수 있다. 신규 POST
+  // 허용 여부는 각 Server Action의 feature 정책에서 별도로 막는다.
+  const readiness = getLaonpayBillingReconciliationReadiness(injectedEnv);
+  const config = readiness.ready ? loadConfig(env) : null;
+  const request = signedPartnerTransport(config, dependencies);
   return {
     readiness,
 

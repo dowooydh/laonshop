@@ -9,13 +9,16 @@ import {
   isLaonpayBillingOrderCardName,
   normalizeLaonpayBillingOrderCardName,
 } from "@/lib/billing";
-import { ClearCartOnPaid } from "./clear-cart";
+import { ClearCartOnPaid, FinishCardCart, NewCartOrder } from "./clear-cart";
+import { isLaonpayCardEnabled } from "@/lib/laonpay/card-client";
+import { CardOrderActions } from "./card-order-actions";
 import { ShipmentInfo } from "@/components/shipment-info";
 import { CancelRequest } from "./cancel-request";
 import { RetryPayment } from "./retry-payment";
 import { BillingStatusSubmit } from "./billing-status-submit";
 import { BillingOrderNotice } from "./billing-order-notice";
 import {
+  isLaonpayCardOrder,
   isPaymentProcessingMarker,
   LAONPAY_BILLING_PROCESSING_MARKER,
 } from "@/lib/order-guard";
@@ -71,21 +74,24 @@ export default async function OrderResultPage({
   params: Promise<{ id: string }>;
   searchParams: Promise<{
     receipt?: string;
+    laonpay?: string;
+    cardRefresh?: string;
     billingRefresh?: string;
     billingCancelRefresh?: string;
   }>;
 }) {
-  const user = await requireShopUser();
   const { id } = await params;
-  const { receipt, billingRefresh, billingCancelRefresh } = await searchParams;
+  const { receipt, billingRefresh, billingCancelRefresh, laonpay, cardRefresh } = await searchParams;
+  const user = await requireShopUser(laonpay === "1" ? `/order/${id}?laonpay=1` : undefined);
   const order = await prisma.shopOrder.findFirst({
     where: { id, userId: user.id },
     include: { items: true },
   });
   if (!order) notFound();
-  const isBillingPaidOrder = isLaonpayBillingOrderCardName(order.cardName);
+  const cardOrder = isLaonpayCardOrder(order.id);
+  const isBillingPaidOrder = !cardOrder && isLaonpayBillingOrderCardName(order.cardName);
   const isManualPaymentDemoOrder =
-    order.cardName?.includes("(수기결제 시연)") === true;
+    !cardOrder && order.cardName?.includes("(수기결제 시연)") === true;
   const billingCancelLedger = isBillingPaidOrder
     ? await prisma.shopBillingCharge
         .findFirst({
@@ -115,11 +121,17 @@ export default async function OrderResultPage({
     billingCancelLedger?.cancelRequest?.laonpayCancelRequestId !== undefined;
 
   const paid = order.status === "PAID";
-  const processing = order.status === "PENDING" && isPaymentProcessingMarker(order.approvalNo);
+  const cardPending = cardOrder && order.status === "PENDING";
+  const cardCancelRequested = cardOrder && order.status === "CANCEL_REQUESTED";
+  const cardRefreshable = cardPending || cardCancelRequested || (cardOrder && paid);
+  // URL은 안내와 조회 계기로만 사용한다. 승인·취소 여부는 본인 주문의 서버 기록만 따른다.
+  const allowContinue = cardPending && laonpay !== "1" &&
+    (cardRefresh === "READY" || cardRefresh === "NOT_CREATED") && isLaonpayCardEnabled();
+  const processing = order.status === "PENDING" && (cardOrder || isPaymentProcessingMarker(order.approvalNo));
   const billingProcessing =
-    order.status === "PENDING" &&
+    !cardOrder && order.status === "PENDING" &&
     order.approvalNo === LAONPAY_BILLING_PROCESSING_MARKER;
-  const retryable = !processing && (order.status === "PENDING" || order.status === "FAILED");
+  const retryable = !cardOrder && !processing && (order.status === "PENDING" || order.status === "FAILED");
   const billingCancelRequestInProgress =
     billingCancelRequestStatus === "REQUESTING" ||
     billingCancelRequestStatus === "REQUESTED" ||
@@ -217,13 +229,15 @@ export default async function OrderResultPage({
                   "취소 상태를 조회하지 못했습니다. 다시 취소하지 말고 고객센터에 문의해 주세요.",
               }
             : null;
-  const s = processing
-    ? { eyebrow: "Payment Processing", heading: "결제 결과를 확인하고 있습니다", tone: "warning" as const }
-    : STATUS[order.status] ?? STATUS.PENDING;
+  const s = allowContinue
+    ? { eyebrow: "Payment Pending", heading: "결제 진행 상태를 확인해 주세요", tone: "warning" as const }
+    : processing
+      ? { eyebrow: "Payment Processing", heading: "결제 결과를 확인하고 있습니다", tone: "warning" as const }
+      : STATUS[order.status] ?? STATUS.PENDING;
 
   // KSNET 매출전표(영수증) — 심사 캡처·소비자 증빙. env 미설정 시 링크만 생략.
   let receiptUrl: string | null = null;
-  if ((paid || order.status === "CANCEL_REQUESTED") && order.pgTrno) {
+  if (!cardOrder && (paid || order.status === "CANCEL_REQUESTED") && order.pgTrno) {
     try {
       receiptUrl = getPgProvider().receiptUrl(order.pgTrno);
     } catch {
@@ -234,7 +248,8 @@ export default async function OrderResultPage({
   return (
     <div className="mx-auto min-w-0 max-w-lg py-8">
       {/* 결제 직후(receipt=1)에만 카트 클리어 — 과거 주문 재조회로 현재 카트가 지워지는 것 방지 */}
-      {paid && receipt === "1" && <ClearCartOnPaid />}
+      {paid && !cardOrder && receipt === "1" && <ClearCartOnPaid />}
+      {cardOrder && !cardPending && <FinishCardCart orderId={order.id} paid={paid || cardCancelRequested} />}
 
       <div className="text-center">
         <StatusMark tone={s.tone} />
@@ -247,7 +262,31 @@ export default async function OrderResultPage({
         </div>
       </div>
 
-      {billingRefreshNotice && (
+      {cardRefreshable && (
+        <div className="mt-5 space-y-3 rounded-[var(--radius-md)] border border-line bg-raised p-4">
+          {cardPending && (
+            <p role="status" className="break-keep text-step--1 leading-relaxed text-fg-muted">
+              {allowContinue
+                ? "같은 주문의 결제창을 이어서 열 수 있습니다. 열기 전에 결제 상태를 다시 확인합니다."
+                : "중복 결제를 막기 위해 새로 결제하지 말고 이 주문에서 결제 상태를 확인해 주세요."}
+            </p>
+          )}
+          {cardRefresh === "UNKNOWN" && (
+            <p role="alert" className="break-keep text-step--1 text-warning">
+              최신 상태를 확인하지 못했습니다. 잠시 후 다시 조회하거나 고객센터에 문의해 주세요.
+            </p>
+          )}
+          <CardOrderActions
+            key={order.id}
+            orderId={order.id}
+            autoRefresh={laonpay === "1"}
+            allowContinue={allowContinue}
+            cancelRequested={cardCancelRequested}
+          />
+        </div>
+      )}
+
+      {!cardOrder && billingRefreshNotice && (
         <BillingOrderNotice
           message={billingRefreshNotice.message}
           alert={billingRefreshNotice.alert}
@@ -264,7 +303,7 @@ export default async function OrderResultPage({
         </p>
       )}
 
-      {billingCancelRefreshMessage && (
+      {!cardOrder && billingCancelRefreshMessage && (
         <BillingOrderNotice
           message={billingCancelRefreshMessage.message}
           alert={billingCancelRefreshMessage.role === "alert"}
@@ -301,18 +340,20 @@ export default async function OrderResultPage({
               </dd>
             </div>
           )}
-          {(paid || order.status === "CANCEL_REQUESTED") && (
+          {(paid || order.status === "CANCEL_REQUESTED" || (cardOrder && order.paidAt)) && (
             <>
               <div className="flex flex-wrap items-start justify-between gap-x-[16px] gap-y-[8px]">
                 <dt className="shrink-0">결제수단</dt>
                 <dd className="min-w-[min(100%,7rem)] flex-1 text-right font-medium text-fg [overflow-wrap:anywhere]">
-                  {isBillingPaidOrder || isManualPaymentDemoOrder
-                    ? isBillingPaidOrder && order.cardName
-                      ? normalizeLaonpayBillingOrderCardName(order.cardName)
+                  {cardOrder
+                    ? `${order.cardName || "카드결제"} (라온페이·홀빅)`
+                    : isBillingPaidOrder || isManualPaymentDemoOrder
+                      ? isBillingPaidOrder && order.cardName
+                        ? normalizeLaonpayBillingOrderCardName(order.cardName)
+                        : order.cardName
                       : order.cardName
-                    : order.cardName
-                      ? `${order.cardName} (KSPAY)`
-                      : "신용카드·간편결제 (KSPAY)"}
+                        ? `${order.cardName} (KSPAY)`
+                        : "신용카드·간편결제 (KSPAY)"}
                 </dd>
               </div>
               {order.paidAt && (
@@ -373,6 +414,8 @@ export default async function OrderResultPage({
 
       <ShipmentInfo orderId={order.id} paid={paid && !isManualPaymentDemoOrder} />
 
+      {cardOrder && (order.status === "FAILED" || order.status === "CANCELED") && <NewCartOrder />}
+
       {retryable && <RetryPayment orderId={order.id} amount={order.totalAmount} />}
 
       {billingProcessing && (
@@ -428,6 +471,7 @@ export default async function OrderResultPage({
           <CancelRequest
             orderId={order.id}
             billing={isBillingPaidOrder}
+            cardOrder={cardOrder}
             demo={isManualPaymentDemoOrder}
           />
         </div>

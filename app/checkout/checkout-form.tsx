@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { AddressInput } from "@/components/address-input";
 import { KspayCheckout } from "@/components/kspay-checkout";
+import { rememberCardCart } from "@/app/order/[id]/clear-cart";
 import { CART_STORAGE_KEY, cartTotal, getCart, type CartItem } from "@/lib/cart";
 import { createCheckoutIdempotencyKey, getCheckoutNonce } from "@/lib/checkout-idempotency";
 import { useRouter } from "next/navigation";
@@ -55,18 +56,20 @@ function cartDisplayFingerprint(items: CartItem[]): string {
 
 export function CheckoutForm({
   initial,
+  laonpayCardEnabled,
   manualPaymentMode,
   billingPaymentMethods,
 }: {
   initial: CheckoutInitial;
+  laonpayCardEnabled: boolean;
   manualPaymentMode: ManualPaymentMode;
   billingPaymentMethods: CheckoutBillingPaymentMethod[];
 }) {
   const router = useRouter();
-  // 결제수단 구성 — KSNET 김민규 팀장 가이드(2026-07): 카드/카카오/네이버/실시간계좌이체/수기(구인증).
+  // 일반 카드만 서버 설정에 따라 라온페이 인증결제창을 사용한다.
   // 가상계좌는 KSNET 미지원+심사 거절 사유로 제외.
   const METHODS = [
-    { id: "card", label: "카드결제", desc: "신용카드 (인증결제)", enabled: true },
+    { id: "card", label: "카드결제", desc: laonpayCardEnabled ? "라온페이 인증결제" : "신용카드 (인증결제)", enabled: true },
     { id: "kakaopay", label: "카카오페이", desc: "카카오페이 간편결제", enabled: true },
     { id: "naverpay", label: "네이버페이", desc: "네이버페이 간편결제", enabled: true },
     { id: "bank", label: "실시간 계좌이체", desc: "은행 계좌 즉시 이체", enabled: true },
@@ -174,6 +177,7 @@ export function CheckoutForm({
       ? isManualPaymentDemoInput(manualCard)
       : isManualPaymentFormComplete(manualCard);
   const isManualSelected = method === manualMethod;
+  const laonpayCard = method === "card" && laonpayCardEnabled;
 
   const submit = async () => {
     if (submitLockedRef.current) return;
@@ -203,7 +207,9 @@ export function CheckoutForm({
     }
     setPending(true);
     let keepLocked = false;
+    let openingCardOrder = false;
     let checkoutIdempotencyKey: string | null = null;
+    let checkoutNonce: string | null = null;
     try {
       // 다른 탭에서 장바구니가 바뀌었을 수 있으므로 제출 직전에 다시 읽는다.
       const currentItems = getCart();
@@ -238,7 +244,8 @@ export function CheckoutForm({
           ? { demoIssuer: manualCard.issuerCode }
           : {}),
       };
-      const idempotencyKey = await createCheckoutIdempotencyKey(orderInput, getCheckoutNonce());
+      checkoutNonce = getCheckoutNonce();
+      const idempotencyKey = await createCheckoutIdempotencyKey(orderInput, checkoutNonce);
       checkoutIdempotencyKey = idempotencyKey;
       const res = await createOrderAction({ ...orderInput, idempotencyKey });
       if (!res.ok) {
@@ -248,24 +255,33 @@ export function CheckoutForm({
         }
         setError(res.error);
       } else if ("redirect" in res) {
-        // 결제창 없는 수기결제 승인 완료 후 주문 확인으로 이동
+        if (res.cardOrderId) {
+          rememberCardCart(res.cardOrderId, checkoutNonce);
+          window.location.replace(res.redirect);
+          keepLocked = true;
+          openingCardOrder = true;
+          return;
+        }
         window.location.href = res.redirect;
         return;
       } else {
         setPay({ formAction: res.formAction, formFields: res.formFields });
       }
     } catch {
-      if (method === "oneclick" && checkoutIdempotencyKey) {
+      if ((method === "oneclick" || laonpayCard) && checkoutIdempotencyKey) {
         keepLocked = true;
         setOneclickUncertain(true);
         setError(
-          "등록카드 결제 응답을 확인하지 못했습니다. 중복 결제를 막기 위해 다시 결제하지 말고 주문 상태를 확인해 주세요.",
+          laonpayCard
+            ? "카드 결제 응답을 확인하지 못했습니다. 다시 결제하지 말고 주문 상태를 확인해 주세요."
+            : "등록카드 결제 응답을 확인하지 못했습니다. 중복 결제를 막기 위해 다시 결제하지 말고 주문 상태를 확인해 주세요.",
         );
         try {
           const recovered = await findCheckoutOrderAction({
             idempotencyKey: checkoutIdempotencyKey,
           });
           if (recovered.ok) {
+            if (laonpayCard && checkoutNonce) rememberCardCart(recovered.orderId, checkoutNonce);
             window.location.href = `/order/${encodeURIComponent(recovered.orderId)}`;
             return;
           }
@@ -278,7 +294,7 @@ export function CheckoutForm({
         );
       }
     } finally {
-      setPending(false);
+      if (!openingCardOrder) setPending(false);
       if (!keepLocked) submitLockedRef.current = false;
     }
   };
@@ -401,8 +417,8 @@ export function CheckoutForm({
               </span>
               <span className="mt-1 block break-keep text-[12px] leading-4 text-fg-subtle">
                 {billingPaymentMethods.length > 0
-                  ? "KSPAY 인증결제·등록카드"
-                  : "KSPAY 인증결제·계좌이체"}
+                  ? "인증결제·등록카드"
+                  : "인증결제·계좌이체"}
               </span>
             </button>
             <button
@@ -633,12 +649,14 @@ export function CheckoutForm({
         <span className="max-w-full break-keep">결제하기</span>
       </Button>
 
-      <p className="text-center text-step--1 text-fg-subtle">
-        {method === "oneclick"
-          ? "등록카드는 LAONPAY 연동 경로에서 안전하게 처리됩니다."
-          : method === "manual_demo"
-            ? "심사용 시연 결제이며 실제 카드 승인·청구는 발생하지 않습니다."
-          : "결제는 KSPAY(KSNET) 인증결제창에서 안전하게 진행됩니다."}
+      <p className="break-keep text-center text-step--1 leading-relaxed text-fg-subtle">
+        {laonpayCard
+          ? "라온페이에서 주문 정보를 확인한 뒤 홀빅 결제창으로 이동합니다. 상품은 이 주문서의 주소로 보내 드립니다. 라온페이에도 같은 배송지를 입력해 주세요."
+          : method === "oneclick"
+            ? "등록카드는 LAONPAY 연동 경로에서 안전하게 처리됩니다."
+            : method === "manual_demo"
+              ? "심사용 시연 결제이며 실제 카드 승인·청구는 발생하지 않습니다."
+              : "결제는 KSPAY(KSNET) 인증결제창에서 안전하게 진행됩니다."}
       </p>
 
       {manualPaymentMode !== "disabled" ? (

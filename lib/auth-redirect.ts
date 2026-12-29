@@ -1,3 +1,5 @@
+import { isLaonpayCardOrder } from "./laonpay/card-id";
+
 const BILLING_RETURN_PATH = "/mypage/settings/billing/return";
 const OPAQUE_ID_PATTERN = /^[A-Za-z0-9_-]{8,128}$/;
 const BILLING_RETURN_STATUSES = new Set([
@@ -14,6 +16,9 @@ export function safeLoginReturnTarget(value: unknown): string | null {
     return null;
   }
   if (!value.startsWith("/") || value.startsWith("//")) return null;
+  // 결제창 복귀 시 로그인 후 원주문을 조회한다. 결제 결과는 URL에서 받지 않는다.
+  const order = /^\/order\/([^/?#]+)\?laonpay=1$/.exec(value);
+  if (order && isLaonpayCardOrder(order[1])) return value;
   // 구매후기 로그인 복귀는 상품 ID와 고정 앵커만 허용한다. 기존 hosted 복귀 계약은 유지한다.
   if (/^\/product\/[A-Za-z0-9_-]{1,100}#reviews$/.test(value)) return value;
   try {

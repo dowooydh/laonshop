@@ -1,6 +1,9 @@
 import Link from "next/link";
 import { requireShopAdmin } from "@/lib/auth";
 import { prisma } from "@/lib/db";
+import { isLaonpayCardOrder } from "@/lib/order-guard";
+import { refreshAdminCardOrderAction } from "../actions";
+import { BillingStatusSubmit } from "@/app/order/[id]/billing-status-submit";
 import { formatKrw } from "@/lib/format";
 import { getCommerceReadiness, getOrderShipment } from "@/lib/commerce/queries";
 import { canFulfilOrder } from "@/lib/commerce/policy";
@@ -9,7 +12,7 @@ export const dynamic = "force-dynamic";
 export default async function AdminOrdersPage({
   searchParams,
 }: {
-  searchParams: Promise<{ page?: string }>;
+  searchParams: Promise<{ page?: string; cardRefresh?: string; checkedOrderId?: string }>;
 }) {
   await requireShopAdmin();
   const params = await searchParams;
@@ -31,6 +34,7 @@ export default async function AdminOrdersPage({
   const rows = await Promise.all(
     orders.map(async (order) => ({
       order,
+      cardOrder: isLaonpayCardOrder(order.id),
       shipping: await getOrderShipment(order.id),
     })),
   );
@@ -73,14 +77,21 @@ export default async function AdminOrdersPage({
       {rows.length === 0 && (
         <p className="bg-raised p-8 text-center">표시할 주문이 없습니다.</p>
       )}
-      {rows.map(({ order, shipping }) => (
+      {rows.map(({ order, cardOrder, shipping }) => (
         <article
           key={order.id}
-          className="min-w-0 space-y-5 rounded-md border border-line p-4 sm:p-6"
+          id={`order-${order.id}`}
+          className="scroll-mt-24 min-w-0 space-y-5 rounded-md border border-line p-4 sm:p-6"
         >
           <div className="flex flex-wrap justify-between gap-3">
             <div>
               <p className="break-all text-sm font-semibold">{order.moid}</p>
+              {cardOrder && (
+                <p className="mt-1 text-sm text-fg-muted">
+                  라온페이 · 홀빅 인증결제
+                  {order.status === "CANCEL_REQUESTED" && " · 라온페이에서 취소 결과를 확인해 주세요."}
+                </p>
+              )}
               <p className="mt-2 text-sm text-fg-subtle">
                 {order.createdAt.toLocaleString("ko-KR", {
                   timeZone: "Asia/Seoul",
@@ -88,10 +99,34 @@ export default async function AdminOrdersPage({
               </p>
             </div>
             <div className="text-sm">
-              <span className="font-semibold">{labels[order.status]}</span>
+              <span className="font-semibold">
+                {cardOrder && order.status === "PENDING" ? "결제 상태 확인" : labels[order.status]}
+              </span>
               <p className="mt-1">{formatKrw(order.totalAmount)}</p>
             </div>
           </div>
+          {cardOrder && (
+            <div className="space-y-2 text-sm">
+              {order.paidAt && order.approvalNo && order.pgTrno && (
+                <p className="break-all text-fg-muted">
+                  라온페이 결제 ID {order.pgTrno} · 승인번호 {order.approvalNo}
+                </p>
+              )}
+              {order.status === "CANCEL_REQUESTED" && order.cancelReason && (
+                <p className="break-all text-fg-muted">취소 사유 {order.cancelReason}</p>
+              )}
+              {params.checkedOrderId === order.id && params.cardRefresh === "UNKNOWN" && (
+                <p role="alert" className="text-warning">
+                  라온페이에서 최신 상태를 확인하지 못했습니다. 발송 전에 다시 조회해 주세요.
+                </p>
+              )}
+              {(order.status === "PENDING" || order.status === "PAID" || order.status === "CANCEL_REQUESTED") && (
+                <form action={refreshAdminCardOrderAction.bind(null, order.id, page)} className="max-w-sm">
+                  <BillingStatusSubmit label="라온페이 결제·취소 상태 조회" />
+                </form>
+              )}
+            </div>
+          )}
           <ul className="space-y-1 text-sm">
             {order.items.map((item) => (
               <li key={item.id}>

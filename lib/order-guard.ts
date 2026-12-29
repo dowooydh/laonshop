@@ -35,8 +35,14 @@ export const PENDING_RESERVATION_MINUTES = 30;
 export const PAYMENT_PROCESSING_MARKER = "__KSPAY_PROCESSING__";
 export const LAONPAY_BILLING_PROCESSING_MARKER = "__LAONPAY_BILLING_PROCESSING__";
 
+export const LAONPAY_CARD_PROCESSING_MARKER = "__LAONPAY_CARD_PROCESSING__";
+
+export { isLaonpayCardOrder } from "./laonpay/card-id";
+
 export function isPaymentProcessingMarker(approvalNo: string | null): boolean {
-  return approvalNo === PAYMENT_PROCESSING_MARKER || approvalNo === LAONPAY_BILLING_PROCESSING_MARKER;
+  return approvalNo === PAYMENT_PROCESSING_MARKER ||
+    approvalNo === LAONPAY_BILLING_PROCESSING_MARKER ||
+    approvalNo === LAONPAY_CARD_PROCESSING_MARKER;
 }
 
 export function shouldStartKspayApproval(
@@ -179,6 +185,7 @@ export async function lockAndValidateInventory(
           o."status" = 'PENDING'
           AND (
             o."approvalNo" IN (${PAYMENT_PROCESSING_MARKER}, ${LAONPAY_BILLING_PROCESSING_MARKER})
+            OR o."approvalNo" = ${LAONPAY_CARD_PROCESSING_MARKER}
             OR o."updatedAt" >= NOW() - INTERVAL '30 minutes'
           )
         )

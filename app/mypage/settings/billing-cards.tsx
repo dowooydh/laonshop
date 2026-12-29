@@ -221,7 +221,7 @@ export function BillingCards({
 
       {!integrationEligible ? (
         <div className="rounded-[var(--radius-md)] border border-line bg-overlay p-[16px] text-step--1 leading-relaxed text-fg-subtle">
-          등록카드는 현재 이용할 수 없습니다. 결제 시 일반 카드결제의 KSPAY 인증결제창을 이용해 주세요.
+          등록카드는 현재 이용할 수 없습니다. 주문할 때 일반 카드결제를 선택해 주세요.
         </div>
       ) : !integrationConfigured ? (
         <div className="rounded-[var(--radius-md)] border border-warning/30 bg-warning/5 p-[16px] text-step--1 leading-relaxed text-fg-muted">
