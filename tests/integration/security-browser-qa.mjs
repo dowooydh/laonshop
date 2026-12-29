@@ -63,6 +63,9 @@ try {
       return Boolean(button && !button.disabled && button.getAttribute("aria-busy") !== "true");
     }, undefined, { timeout: 15000 });
     await passwordReady.dispose();
+    await page.locator('form:has(#s-cur)').getByText("저장되었습니다", { exact: false }).waitFor({ state: "visible" });
+    assert.equal(await page.locator('#s-cur').inputValue() === "", true);
+    assert.equal(await page.locator('#s-next').inputValue() === "", true);
     assert.equal(await page.getByRole("button", { name: "비밀번호 변경", exact: true }).isEnabled(), true);
     assert.notEqual(await page.getByRole("button", { name: "비밀번호 변경", exact: true }).getAttribute("aria-busy"), "true");
     const protectedResponse = await page.goto(`${base}/mypage`, { waitUntil: "networkidle" });

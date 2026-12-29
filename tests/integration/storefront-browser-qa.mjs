@@ -140,6 +140,10 @@ try {
     });
     await cardPage.goto(base + cardPath + "?laonpay=1", { waitUntil: "domcontentloaded" });
     await cardPage.waitForURL(base + cardPath + "?cardRefresh=UNKNOWN", { waitUntil: "networkidle" });
+    // URL이 먼저 바뀌어도 최종 응답과 조회 버튼이 실제로 표시되어야 한다.
+    await cardPage.getByRole("alert").filter({ hasText: "최신 상태를 확인하지 못했습니다" }).waitFor({ state: "visible" });
+    await cardPage.getByRole("button", { name: "결제 상태 조회" }).waitFor({ state: "visible" });
+    assert.ok(await cardPage.getByRole("button", { name: "결제 상태 조회" }).isEnabled());
     assert.equal(checksSent, 1);
     assert.equal(await cardPage.getByRole("heading", { name: "결제 결과를 확인하고 있습니다" }).count(), 1);
     assert.equal(await cardPage.getByRole("button", { name: "결제 상태 조회" }).count(), 1);

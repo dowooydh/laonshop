@@ -73,5 +73,8 @@ test("일반 카드 복귀 시 기본 POST는 상태 조회이며, 미확정 주
   assert.match(page, /cardRefresh === "READY" \|\| cardRefresh === "NOT_CREATED"/);
   assert.match(actions, /checked.current = true;\s*form.current.requestSubmit\(\)/);
   assert.match(actions, /<form ref=\{form\} action=\{refreshCardOrderFormAction\.bind/);
+  assert.match(actions, /await refreshCardOrderAction\(orderId\)/);
+  assert.match(actions, /window\.location\.replace\(path\)/);
+  assert.match(actions, /trigger\?\.hasAttribute\("data-continue-card"\)/);
   assert.match(actions, /allowContinue && \([\s\S]*formAction=\{continueCardOrderFormAction\.bind/);
 });

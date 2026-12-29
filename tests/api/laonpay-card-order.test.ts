@@ -176,6 +176,17 @@ test("결제 재개·조회 도중 세션이 끝나면 원주문 조회 주소�
   assert.equal(h.state.gets + h.state.posts + h.state.writes + h.state.kspays, 0);
 });
 
+test("복귀 조회는 준비된 결제도 기존 주문으로만 보내며 결제창을 열거나 새로 만들지 않는다", async () => {
+  const h = harness();
+  assert.equal(await h.actions.refreshCardOrderAction(h.order.id), `/order/${h.order.id}?cardRefresh=READY`);
+  assert.equal(h.state.gets, 1);
+  assert.equal(h.state.posts + h.state.kspays, 0);
+  h.state.getError = noOrder;
+  assert.equal(await h.actions.refreshCardOrderAction(h.order.id), `/order/${h.order.id}?cardRefresh=NOT_CREATED`);
+  assert.equal(h.state.posts + h.state.kspays, 0);
+  assert.equal(h.order.status, "PENDING");
+});
+
 test("신규 카드만 서버 금액·주문 생성시각 기준 일회용 링크를 쓰고, 같은 주문 재진입은 조회로 회수", async () => {
   const h = harness();
   h.state.exists = false;
