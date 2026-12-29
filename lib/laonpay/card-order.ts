@@ -26,11 +26,18 @@ type CardSync = {
 };
 
 const orderSelect = {
-  id: true, status: true, totalAmount: true, createdAt: true,
+  id: true, status: true, totalAmount: true, createdAt: true, moid: true, updatedAt: true,
   pgTrno: true, approvalNo: true, paidAt: true,
   items: { select: { name: true, price: true, qty: true } },
 } as const;
 type Order = Prisma.ShopOrderGetPayload<{ select: typeof orderSelect }>;
+
+// 일반 카드 주문만 자동 대사한다. 미확정 주문의 시각이나 예약 마커는 바꾸지 않는다.
+const awaitingCard = {
+  status: "PENDING", approvalNo: LAONPAY_CARD_PROCESSING_MARKER,
+  paidAt: null, pgTrno: null, cardName: null, cancelRequestedAt: null, cancelReason: null,
+  billingCharge: null, shipment: null,
+} satisfies Prisma.ShopOrderWhereInput;
 
 function cartKey(items: RequestedOrderItem[]): string {
   return JSON.stringify(mergeRequestedItems(items)
@@ -96,17 +103,21 @@ function pending(order: Order): boolean {
 // 라온페이만 승인·취소를 실행한다. 브라우저 복귀 주소나 전달된 상태로 확정하지 않는다.
 // 재고는 원상품 수량을 수정하지 않고 order-guard가 주문 상태별로 합산한다.
 async function applyResult(
-  userId: string, input: CardOrderRequest, result: CardOrderResult,
+  userId: string, input: CardOrderRequest, result: CardOrderResult, scheduled?: Order,
 ): Promise<CardSync> {
   if (result.orderId !== input.orderId || result.amount !== input.amount) return UNKNOWN;
   return prisma.$transaction(async (tx): Promise<CardSync> => {
     await acquireTransactionLock(tx, `order:${input.orderId}`);
-    const where = { id: input.orderId, userId };
+    const where = {
+      id: input.orderId, userId,
+      ...(scheduled && { ...awaitingCard, moid: scheduled.moid, updatedAt: scheduled.updatedAt }),
+    };
     const current = await tx.shopOrder.findFirst({ where, select: orderSelect });
     if (
       !current || current.totalAmount !== input.amount ||
       !matchesTotal(current) ||
-      requestFor(current).expiresAt !== input.expiresAt
+      requestFor(current).expiresAt !== input.expiresAt ||
+      requestFor(current).goodsName !== input.goodsName
     ) return UNKNOWN;
 
     if (current.status === "CANCELED" || current.status === "FAILED") {
@@ -155,19 +166,24 @@ async function applyResult(
   });
 }
 
-type CardOperation = "CREATE" | "CONTINUE" | "CHECK";
+type CardOperation = "CREATE" | "CONTINUE" | "CHECK" | "SCHEDULED";
 type CardOutcome = CardSync & { checkoutUrl?: string };
 
 async function reconcile(orderId: string, userId: string, mode: CardOperation): Promise<CardOutcome> {
   if (!isLaonpayCardOrder(orderId) || !userId) return UNKNOWN;
-  const order = await prisma.shopOrder.findFirst({ where: { id: orderId, userId }, select: orderSelect });
+  const scheduled = mode === "SCHEDULED";
+  const order = await prisma.shopOrder.findFirst({
+    where: { id: orderId, userId, ...(scheduled && awaitingCard) }, select: orderSelect,
+  });
   if (!order || !matchesTotal(order)) return UNKNOWN;
   if (order.status === "CANCELED" || order.status === "FAILED") return { status: order.status };
   if (!pending(order) && !["PAID", "CANCEL_REQUESTED"].includes(order.status)) return UNKNOWN;
 
   const input = requestFor(order);
   const expires = Date.parse(input.expiresAt);
-  const mayOpen = mode !== "CHECK" && pending(order) && isLaonpayCardConfigured() && Date.now() < expires;
+  if (scheduled && (Date.now() < expires || !/^LP[A-F0-9]{30}$/.test(order.moid))) return UNKNOWN;
+  const mayOpen = (mode === "CREATE" || mode === "CONTINUE") &&
+    pending(order) && isLaonpayCardConfigured() && Date.now() < expires;
   let posted = mode === "CREATE" && mayOpen;
   let response = posted
     ? await createCardOrder(input)
@@ -186,11 +202,13 @@ async function reconcile(orderId: string, userId: string, mode: CardOperation): 
       return applyResult(userId, input, {
         orderId, amount: input.amount, status: "FAILED", checkoutUrl: null,
         paymentId: null, approvalNo: null, paidAt: null, cardName: null,
-      });
+      }, scheduled ? order : undefined);
     }
     return UNKNOWN;
   }
-  const state = await applyResult(userId, input, response.data);
+  // 취소 대사는 기존 권한과 원승인 확인 절차를 거친다.
+  if (scheduled && response.data.status !== "FAILED" && response.data.status !== "PAID") return UNKNOWN;
+  const state = await applyResult(userId, input, response.data, scheduled ? order : undefined);
   if (mayOpen && state.status === "READY" && response.data.checkoutUrl) {
     return { status: "READY", checkoutUrl: response.data.checkoutUrl };
   }
@@ -199,6 +217,39 @@ async function reconcile(orderId: string, userId: string, mode: CardOperation): 
 
 export function syncCardOrder(orderId: string, userId: string): Promise<CardSync> {
   return reconcile(orderId, userId, "CHECK").catch(() => UNKNOWN);
+}
+
+export async function reconcileExpiredReservations() {
+  const now = Date.now();
+  const where = {
+    ...awaitingCard, id: { startsWith: "lh" },
+    createdAt: { lte: new Date(now - PENDING_RESERVATION_MINUTES * 60_000) },
+  };
+  // 같은 보류 주문이 앞 페이지를 계속 차지해도 다음 주문을 확인한다.
+  // 별도 시각 갱신이나 영속 커서 없이 안정적인 정렬 기준으로 5분마다 순환한다.
+  const take = 12;
+  const total = await prisma.shopOrder.count({ where });
+  const summary = { checked: 0, failed: 0, paid: 0, held: 0, remaining: total };
+  if (!total) return summary;
+  const page = Math.floor(now / (5 * 60_000)) % Math.ceil(total / take);
+  const orders = await prisma.shopOrder.findMany({
+    where, select: { id: true, userId: true }, orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+    take, skip: page * take,
+  });
+  // 외부 조회는 DB 잠금 밖에서 제한된 수만 병렬 실행한다.
+  for (let i = 0; i < orders.length; i += 3) {
+    const group = orders.slice(i, i + 3);
+    const results = await Promise.all(group.map(({ id, userId }) =>
+      reconcile(id, userId, "SCHEDULED").catch(() => UNKNOWN)));
+    for (const result of results) {
+      summary.checked++;
+      if (result.status === "FAILED") summary.failed++;
+      else if (result.status === "PAID") summary.paid++;
+      else summary.held++;
+    }
+  }
+  summary.remaining = Math.max(0, total - summary.checked);
+  return summary;
 }
 
 export function cardStatusPath(orderId: string, result: CardSync): string {

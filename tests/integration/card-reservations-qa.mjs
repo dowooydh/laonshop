@@ -1,0 +1,167 @@
+// Exercise the actual cron handler, signed transport and PostgreSQL inventory lock.
+// Only the partner response is stubbed. Never fall through to a network transport.
+import assert from "node:assert/strict";
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, verify } from "node:crypto";
+import { networkInterfaces } from "node:os";
+
+export async function checkCardReservations(db, userId) {
+  assert.equal(process.cwd(), "/scratch/source");
+  assert.deepEqual(Object.keys(networkInterfaces()), ["lo"]);
+  assert.equal(process.env.DATABASE_URL, "postgresql://qa_owner@127.0.0.1:55432/laonshop_qa");
+  assert.equal(process.env.VERCEL_ENV, "preview");
+  for (const key of ["LAONPAY_PARTNER_KEY_ID", "LAONPAY_PARTNER_PRIVATE_KEY", "CRON_SECRET", "LAONPAY_CARD_ENABLED"]) {
+    assert.equal(process.env[key], undefined);
+  }
+
+  const guard = await import("../../lib/order-guard.ts");
+  const { pendingCardForCart } = await import("../../lib/laonpay/card-order.ts");
+  const { NextRequest } = await import("next/server.js");
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const bearer = randomBytes(32).toString("hex");
+  const buyer = await db.shopUser.findUniqueOrThrow({ where: { id: userId } });
+  assert.equal(buyer.role, "CUSTOMER");
+  const sizes = ["XS", "S", "M", "L", "XL", "2XL", "3XL", "4XL", "5XL"];
+  const product = await db.product.create({ data: { name: "격리 예약 상품", price: 1000, stock: 10, sizes: sizes.join(",") } });
+  const ids = new Map(), calls = [], badCalls = [];
+  const selection = { userId, id: { in: [] } };
+  const old = (minutes) => new Date(Date.now() - minutes * 60_000);
+  const original = globalThis.fetch;
+  const marker = guard.LAONPAY_CARD_PROCESSING_MARKER;
+  const snapshot = () => db.shopOrder.findMany({ where: selection, orderBy: { id: "asc" } });
+  const available = async qty => (await db.$transaction(tx =>
+    guard.lockAndValidateInventory(tx, [{ productId: product.id, qty, size: "XS" }]))).ok;
+  const blockedBy = size => db.$transaction(async tx => {
+    await guard.acquireTransactionLock(tx, "card-checkout-user:" + userId);
+    return pendingCardForCart(tx, userId, [{ productId: product.id, qty: 1, size }]);
+  });
+  const error = (status, code) => Response.json({ error: { code, message: "격리 응답" } }, { status });
+
+  try {
+    const fixtures = [
+      ["failed"], ["paid"], ["waiting"], ["wrongAmount"], ["missing", 31], ["unavailable"],
+      ["recent", 5], ["legacy", 120, guard.PAYMENT_PROCESSING_MARKER],
+      ["billing", 120, guard.LAONPAY_BILLING_PROCESSING_MARKER],
+    ];
+    for (const [index, [key, minutes = 120, approvalNo = marker]] of fixtures.entries()) {
+      const createdAt = old(minutes);
+      const order = await db.shopOrder.create({ data: {
+        ...(approvalNo === marker ? { id: "lh" + randomUUID() } : {}),
+        status: "PENDING", userId, approvalNo, createdAt, updatedAt: createdAt,
+        totalAmount: product.price, moid: guard.createIdempotentMoid(userId, randomBytes(32).toString("hex")),
+        receiverName: "격리", receiverPhone: "01000000000", address: "테스트 배송지",
+        items: { create: { productId: product.id, name: product.name, price: product.price, qty: 1, size: sizes[index] } },
+      } });
+      ids.set(key, order.id);
+      selection.id.in.push(order.id);
+    }
+    const before = await snapshot();
+    assert.equal(await blockedBy("XS"), ids.get("failed"));
+    assert.equal(await available(1), true);
+    assert.equal(await available(2), false);
+
+    // Assertion failures within fetch would be converted to UNKNOWN by the client.
+    // Keep an explicit counter and verify every attempted request outside that boundary.
+    globalThis.fetch = async (input, init) => {
+      try {
+        const url = new URL(input);
+        const headers = new Headers(init.headers);
+        const body = init.body ?? "";
+        const key = headers.get("idempotency-key") ?? "";
+        const message = ["v1", init.method, url.pathname, headers.get("x-laonpay-timestamp"),
+          headers.get("x-laonpay-nonce"), key, createHash("sha256").update(body).digest("hex")].join("\n");
+        assert.ok(verify(null, Buffer.from(message), publicKey, Buffer.from(headers.get("x-laonpay-signature"), "base64url")));
+        assert.equal(headers.get("x-laonpay-partner-id"), "laonshop");
+        assert.equal(headers.get("x-laonpay-key-id"), "qa");
+        assert.equal(init.redirect, "error");
+        const base = "https://pay.laonpay.com/api/partner/v1/card-orders";
+        if (init.method === "POST") {
+          const orderId = ids.get("unavailable");
+          const createdAt = before.find(row => row.id === orderId).createdAt;
+          assert.equal(url.href, base);
+          assert.equal(key, orderId.slice(2));
+          assert.deepEqual(JSON.parse(body), { orderId, amount: product.price, goodsName: product.name,
+            expiresAt: new Date(createdAt.getTime() + 30 * 60_000).toISOString() });
+          calls.push("expired-proof");
+          return error(503, "CARD_ORDER_UNAVAILABLE");
+        }
+        assert.equal(init.method, "GET");
+        assert.equal(key, "");
+        assert.equal(body, "");
+        const orderId = url.pathname.split("/").at(-1);
+        assert.equal(url.href, base + "/" + orderId);
+        const [which] = [...ids].find(([, id]) => id === orderId);
+        calls.push(which);
+        if (which === "missing" || which === "unavailable") return error(404, "CARD_ORDER_NOT_FOUND");
+        const result = { orderId, amount: product.price, status: "FAILED", checkoutUrl: null,
+          paymentId: null, approvalNo: null, cardName: null, paidAt: null };
+        if (which === "waiting") result.status = "PENDING";
+        if (which === "wrongAmount") result.amount += 1;
+        if (which === "paid") Object.assign(result, {
+          status: "PAID", paymentId: "qa_card_ref", approvalNo: "12345678", paidAt: old(115).toISOString(), cardName: "격리 카드",
+        });
+        return Response.json(result);
+      } catch (e) {
+        badCalls.push(e.name);
+        throw e;
+      }
+    };
+    Object.assign(process.env, {
+      VERCEL_ENV: "production", LAONPAY_CARD_ENABLED: "1", LAONPAY_PARTNER_KEY_ID: "qa",
+      LAONPAY_PARTNER_PRIVATE_KEY: privateKey.export({ format: "der", type: "pkcs8" }).toString("base64"),
+    });
+    const { GET } = await import("../../app/api/cron/card-reservations/route.ts");
+    const run = token => GET(new NextRequest("https://laonshop.com/api/cron/card-reservations", {
+      headers: token ? { authorization: "Bearer " + token } : {},
+    }));
+    assert.ok([401, 503].includes((await run("undefined")).status));
+    process.env.CRON_SECRET = bearer;
+    assert.equal((await run()).status, 401);
+    assert.equal((await run(randomBytes(32).toString("hex"))).status, 401);
+    process.env.LAONPAY_CARD_ENABLED = "0";
+    assert.equal((await run(bearer)).status, 503);
+    process.env.LAONPAY_CARD_ENABLED = "1";
+    assert.deepEqual(calls, []);
+    assert.deepEqual(await snapshot(), before);
+
+    const response = await run(bearer);
+    assert.equal(response.status, 200);
+    const summary = await response.json();
+    assert.deepEqual([summary.checked, summary.failed, summary.paid, summary.held], [6, 1, 1, 4]);
+    assert.ok(before.every(row => !JSON.stringify(summary).includes(row.id)));
+    assert.deepEqual(badCalls, []);
+    assert.deepEqual(calls.sort(), ["expired-proof", "failed", "missing", "paid", "unavailable", "waiting", "wrongAmount"]);
+    const after = await snapshot();
+    const get = (rows, key) => rows.find(row => row.id === ids.get(key));
+    const failed = get(after, "failed");
+    assert.deepEqual(failed, { ...get(before, "failed"), status: "FAILED", approvalNo: null, updatedAt: failed.updatedAt });
+    const paid = get(after, "paid");
+    assert.ok(paid.paidAt instanceof Date);
+    assert.deepEqual(paid, { ...get(before, "paid"), status: "PAID", approvalNo: "12345678", pgTrno: "qa_card_ref",
+      cardName: "격리 카드", paidAt: paid.paidAt, updatedAt: paid.updatedAt });
+    for (const key of ["waiting", "wrongAmount", "missing", "unavailable", "recent", "legacy", "billing"]) {
+      assert.deepEqual(get(after, key), get(before, key));
+    }
+    assert.equal(await available(2), true);
+    assert.equal(await available(3), false);
+    assert.equal(await blockedBy("XS"), undefined);
+    assert.equal(await blockedBy("M"), ids.get("waiting"));
+
+    calls.length = 0;
+    const replay = await run(bearer);
+    assert.equal(replay.status, 200);
+    assert.ok(!calls.includes("paid") && !calls.includes("failed"));
+    assert.deepEqual(badCalls, []);
+    assert.deepEqual(await snapshot(), after);
+    assert.equal((await db.product.findUniqueOrThrow({ where: { id: product.id } })).stock, product.stock);
+  } finally {
+    globalThis.fetch = original;
+    process.env.VERCEL_ENV = "preview";
+    delete process.env.LAONPAY_CARD_ENABLED;
+    delete process.env.LAONPAY_PARTNER_KEY_ID;
+    delete process.env.LAONPAY_PARTNER_PRIVATE_KEY;
+    delete process.env.CRON_SECRET;
+    await db.shopOrderItem.deleteMany({ where: { productId: product.id, orderId: selection.id } });
+    await db.shopOrder.deleteMany({ where: selection });
+    await db.product.delete({ where: { id: product.id } });
+  }
+}
