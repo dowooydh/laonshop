@@ -110,7 +110,7 @@ async function applyResult(
     await acquireTransactionLock(tx, `order:${input.orderId}`);
     const where = {
       id: input.orderId, userId,
-      ...(scheduled && { ...awaitingCard, moid: scheduled.moid, updatedAt: scheduled.updatedAt }),
+      ...(scheduled && { AND: awaitingCard, moid: scheduled.moid, updatedAt: scheduled.updatedAt }),
     };
     const current = await tx.shopOrder.findFirst({ where, select: orderSelect });
     if (
