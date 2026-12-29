@@ -7,10 +7,12 @@ import { requestCancelAction } from "../actions";
 export function CancelRequest({
   orderId,
   billing = false,
+  cardOrder = false,
   demo = false,
 }: {
   orderId: string;
   billing?: boolean;
+  cardOrder?: boolean;
   demo?: boolean;
 }) {
   const [open, setOpen] = useState(false);
@@ -94,7 +96,7 @@ export function CancelRequest({
           className="min-h-11 shrink-0"
           onClick={() => setOpen(true)}
         >
-          {billing ? "전체 주문 취소 요청" : demo ? "시연 주문 취소" : "취소·반품 신청"}
+          {billing || cardOrder ? "전체 주문 취소 요청" : demo ? "시연 주문 취소" : "취소·반품 신청"}
         </Button>
       </div>
     );
@@ -103,9 +105,13 @@ export function CancelRequest({
   return (
     <div className="space-y-3">
       <p className="font-mono text-step--1 uppercase tracking-widest text-fg-subtle">
-        {billing ? "전체 주문 취소 요청" : demo ? "시연 주문 취소" : "취소·반품 신청"}
+        {billing || cardOrder ? "전체 주문 취소 요청" : demo ? "시연 주문 취소" : "취소·반품 신청"}
       </p>
-      {billing ? (
+      {cardOrder ? (
+        <p className="rounded-[var(--radius-md)] border border-warning/30 bg-warning/5 p-3 text-step--1 leading-relaxed text-fg-muted">
+          전체 결제금액에 대한 취소 요청입니다. 접수 후 카드 취소가 완료되면 주문 상세에서 확인할 수 있습니다.
+        </p>
+      ) : billing ? (
         <p className="rounded-[var(--radius-md)] border border-warning/30 bg-warning/5 p-3 text-step--1 leading-relaxed text-fg-muted">
           등록카드 결제는 부분취소를 지원하지 않습니다. 이 요청은 주문의 모든
           상품과 전체 결제금액을 대상으로 하며, 실제 취소는 LAONPAY 관리자가
@@ -124,7 +130,7 @@ export function CancelRequest({
         </p>
       ) : null}
       <Label htmlFor={reasonId}>
-        {billing ? "전체 취소 사유 (선택)" : demo ? "시연 취소 사유 (선택)" : "취소·반품 사유 (선택)"}
+        {billing || cardOrder ? "전체 취소 사유 (선택)" : demo ? "시연 취소 사유 (선택)" : "취소·반품 사유 (선택)"}
       </Label>
       <Textarea
         ref={reasonRef}

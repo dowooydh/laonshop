@@ -35,8 +35,18 @@ export const PENDING_RESERVATION_MINUTES = 30;
 export const PAYMENT_PROCESSING_MARKER = "__KSPAY_PROCESSING__";
 export const LAONPAY_BILLING_PROCESSING_MARKER = "__LAONPAY_BILLING_PROCESSING__";
 
+export const LAONPAY_CARD_PROCESSING_MARKER = "__LAONPAY_CARD_PROCESSING__";
+
+// 기존 CUID 주문과 별도 네임스페이스다. 승인 후 마커가 사라져도 PG 경로는 바뀌지 않는다.
+export function isLaonpayCardOrder(orderId: string): boolean {
+  return typeof orderId === "string" &&
+    /^lh[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(orderId);
+}
+
 export function isPaymentProcessingMarker(approvalNo: string | null): boolean {
-  return approvalNo === PAYMENT_PROCESSING_MARKER || approvalNo === LAONPAY_BILLING_PROCESSING_MARKER;
+  return approvalNo === PAYMENT_PROCESSING_MARKER ||
+    approvalNo === LAONPAY_BILLING_PROCESSING_MARKER ||
+    approvalNo === LAONPAY_CARD_PROCESSING_MARKER;
 }
 
 export function shouldStartKspayApproval(
@@ -179,6 +189,7 @@ export async function lockAndValidateInventory(
           o."status" = 'PENDING'
           AND (
             o."approvalNo" IN (${PAYMENT_PROCESSING_MARKER}, ${LAONPAY_BILLING_PROCESSING_MARKER})
+            OR o."approvalNo" = ${LAONPAY_CARD_PROCESSING_MARKER}
             OR o."updatedAt" >= NOW() - INTERVAL '30 minutes'
           )
         )

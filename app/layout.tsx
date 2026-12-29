@@ -221,7 +221,7 @@ export default async function ShopLayout({ children }: { children: React.ReactNo
                     </a>
                   </span>
                 </div>
-                <p className="mt-3">© LAON SHOP · ㈜커스텀오더. 일반 인증결제는 KSPAY(KSNET), 등록카드는 LAONPAY 연동 경로로 구분하여 처리됩니다.</p>
+                <p className="mt-3">© LAON SHOP · ㈜커스텀오더. 결제는 주문서에 표시된 수단에 따라 LAONPAY(홀빅 인증결제·등록카드) 또는 KSPAY(KSNET)에서 진행됩니다.</p>
               </div>
             </div>
           </footer>

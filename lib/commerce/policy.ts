@@ -25,6 +25,7 @@ export function canFulfilOrder(order: {
   return order.status === "PAID" && order.paidAt !== null &&
     !order.approvalNo?.startsWith(MANUAL_PAYMENT_DEMO_APPROVAL_PREFIX) &&
     // 이 모듈은 택배사 선택 UI에서도 사용하므로 서버 전용 order-guard를 import하지 않는다.
+    order.approvalNo !== "__LAONPAY_CARD_PROCESSING__" &&
     order.approvalNo !== "__KSPAY_PROCESSING__" && order.approvalNo !== "__LAONPAY_BILLING_PROCESSING__";
 }
 

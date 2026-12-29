@@ -1,6 +1,7 @@
 import type { ShopOrder, ShopOrderItem } from "@/lib/db";
 import { getOrderShipment } from "@/lib/commerce/queries";
 import { formatKrw } from "@/lib/format";
+import { isLaonpayCardOrder } from "@/lib/order-guard";
 import { normalizeLaonpayBillingOrderCardName } from "@/lib/billing";
 import { PrintButton } from "./print-button";
 const dt = (date: Date | null) =>
@@ -18,6 +19,7 @@ export async function OrderStatement({
     CANCEL_REQUESTED: "취소·반품 접수",
     CANCELED: "취소완료",
   };
+  const cardOrder = isLaonpayCardOrder(order.id);
   const demo =
     order.approvalNo?.startsWith("DEMO-") ||
     order.cardName?.includes("수기결제 시연");
@@ -41,13 +43,17 @@ export async function OrderStatement({
         <dt>주문일시</dt>
         <dd>{dt(order.createdAt)}</dd>
         <dt>현재 상태</dt>
-        <dd>{labels[order.status]}</dd>
+        <dd>{cardOrder && order.status === "PENDING" ? "결제 상태 확인" : labels[order.status]}</dd>
         <dt>주문금액</dt>
         <dd>{formatKrw(order.totalAmount)}</dd>
         <dt>결제일시</dt>
         <dd>{dt(order.paidAt)}</dd>
         <dt>결제수단</dt>
-        <dd>{order.cardName ? normalizeLaonpayBillingOrderCardName(order.cardName) : "기록 없음"}</dd>
+        <dd>
+          {cardOrder
+            ? `${order.cardName || "카드결제"} (라온페이·홀빅)`
+            : order.cardName ? normalizeLaonpayBillingOrderCardName(order.cardName) : "기록 없음"}
+        </dd>
         <dt>취소·반품 접수</dt>
         <dd>{dt(order.cancelRequestedAt)}</dd>
       </dl>

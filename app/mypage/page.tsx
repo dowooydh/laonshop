@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/db";
+import { isLaonpayCardOrder } from "@/lib/order-guard";
 import { formatKrw } from "@/lib/format";
 import { EmptyState } from "@/lib/ui";
 import { requireShopUser } from "@/lib/auth";
@@ -36,8 +37,12 @@ export default async function MyPage() {
 
   const rows: OrderRow[] = orders.map((o) => ({
     id: o.id,
-    href: `/order/${o.id}`,
-    statusLabel: STATUS_LABEL[o.status] ?? o.status,
+    href: isLaonpayCardOrder(o.id) && (o.status === "PENDING" || o.status === "CANCEL_REQUESTED")
+      ? `/order/${o.id}?laonpay=1`
+      : `/order/${o.id}`,
+    statusLabel: isLaonpayCardOrder(o.id) && o.status === "PENDING"
+      ? "결제 상태 확인"
+      : STATUS_LABEL[o.status] ?? o.status,
     badgeVariant:
       o.status === "PAID"
         ? "green"

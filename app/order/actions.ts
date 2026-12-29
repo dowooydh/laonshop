@@ -12,6 +12,7 @@ import {
   isLaonpayBillingOrderCardName,
 } from "@/lib/billing";
 import { createKspayResultToken } from "@/lib/kspay/result-token";
+import { cardCheckoutDestination, cardStatusPath, pendingCardForCart, syncCardOrder } from "@/lib/laonpay/card-order";
 import { createLaonpayBillingClient } from "@/lib/laonpay/billing-client";
 import type {
   BillingCancelRequestStatus,
@@ -30,6 +31,7 @@ import {
 } from "@/lib/laonpay/billing-policy";
 import {
   acquireTransactionLock,
+  isLaonpayCardOrder,
   isPaymentProcessingMarker,
   LAONPAY_BILLING_PROCESSING_MARKER,
   lockAndValidateInventory,
@@ -49,12 +51,12 @@ export type CancelResult =
   | { ok: true }
   | { ok: false; error: string; retryBlocked?: true };
 
-async function requestKspayCancel(
+async function recordCancelRequest(
   orderId: string,
   userId: string,
   reason: string | undefined,
 ): Promise<CancelResult> {
-  // 기존 KSPAY 주문은 신청만 기록하고 운영자가 KSTA에서 수동 취소한다.
+  // 취소 신청만 접수한다. 실제 취소는 각 원거래 경로에서 별도로 처리한다.
   const updated = await prisma.shopOrder.updateMany({
     where: { id: orderId, userId, status: "PAID" },
     data: {
@@ -79,6 +81,9 @@ export async function requestCancelAction(input: { orderId: string; reason?: str
     select: { cardName: true },
   });
   if (!orderSnapshot) return { ok: false, error: "취소 신청할 수 없는 주문입니다." };
+  if (isLaonpayCardOrder(parsed.data.orderId)) {
+    return recordCancelRequest(parsed.data.orderId, user.id, parsed.data.reason);
+  }
   const labeledBillingOrder = isLaonpayBillingOrderCardName(orderSnapshot.cardName);
 
   if (!isBillingIntegrationEnabled(user.email)) {
@@ -91,7 +96,7 @@ export async function requestCancelAction(input: { orderId: string; reason?: str
         retryBlocked: true,
       };
     }
-    return requestKspayCancel(parsed.data.orderId, user.id, parsed.data.reason);
+    return recordCancelRequest(parsed.data.orderId, user.id, parsed.data.reason);
   }
 
   // 결제 원장 스키마가 아직 적용되지 않은 배포에서는 기존 KSPAY 취소로 추정해
@@ -112,12 +117,12 @@ export async function requestCancelAction(input: { orderId: string; reason?: str
         error: "등록카드 결제 내역을 확인할 수 없습니다. 재신청하지 말고 고객센터에 문의해 주세요.",
       };
     }
-    return requestKspayCancel(parsed.data.orderId, user.id, parsed.data.reason);
+    return recordCancelRequest(parsed.data.orderId, user.id, parsed.data.reason);
   }
   // 등록카드 거절 뒤 같은 주문번호로 KSPAY 재결제에 성공한 주문은 기존의
   // DECLINED 원장이 남아 있어도 현재 결제수단 기준으로 KSPAY 취소 신청을 사용한다.
   if (!labeledBillingOrder && existingCharge.status === "DECLINED") {
-    return requestKspayCancel(parsed.data.orderId, user.id, parsed.data.reason);
+    return recordCancelRequest(parsed.data.orderId, user.id, parsed.data.reason);
   }
   if (existingCharge.status !== "PAID") {
     return {
@@ -1279,6 +1284,20 @@ export async function refreshBillingChargeStatusFormAction(
   redirect(`/order/${encodeURIComponent(orderId)}?billingRefresh=${outcome}`);
 }
 
+// 브라우저는 주문 ID만 전달한다. 로그인한 주문자의 원장과 서버 간 조회로만 결과를 반영한다.
+export async function refreshCardOrderFormAction(orderId: string): Promise<never> {
+  const user = await requireShopUser();
+  if (!isLaonpayCardOrder(orderId)) redirect("/mypage");
+  const result = await syncCardOrder(orderId, user.id);
+  redirect(cardStatusPath(orderId, result));
+}
+
+export async function continueCardOrderFormAction(orderId: string): Promise<never> {
+  const user = await requireShopUser();
+  if (!isLaonpayCardOrder(orderId)) redirect("/mypage");
+  redirect(await cardCheckoutDestination(orderId, user.id, "CONTINUE"));
+}
+
 // ── 결제 재개 — 결제창이 닫혔거나 실패한 주문(PENDING/FAILED)을 같은 주문번호로 다시 결제 ──
 
 const retrySchema = z.object({
@@ -1301,12 +1320,16 @@ export async function retryPaymentAction(input: {
   const parsed = retrySchema.safeParse(input);
   if (!parsed.success) return { ok: false, error: "입력값을 확인해 주세요." };
   const { orderId, method } = parsed.data;
+  if (isLaonpayCardOrder(orderId)) {
+    return { ok: false, error: "기존 카드 주문에서 결제 상태를 확인해 주세요." };
+  }
   const disabledBilling = getDisabledBillingResult(method);
   if (disabledBilling) return disabledBilling;
 
   // 주문 잠금과 상품 행 잠금 안에서 재고를 다시 확인한다. 실패 주문도 같은 주문번호로만
   // 재개하며, 이미 결제된 주문은 어떤 재시도도 상태를 바꾸지 않는다.
   const prepared = await prisma.$transaction(async (tx) => {
+    await acquireTransactionLock(tx, `card-checkout-user:${user.id}`);
     if (isBillingIntegrationAccount(user.email)) {
       await acquireTransactionLock(tx, `billing-checkout-user:${user.id}`);
       const unresolvedOtherOrder = await tx.shopOrder.findFirst({
@@ -1333,6 +1356,9 @@ export async function retryPaymentAction(input: {
     }
     if (isPaymentProcessingMarker(order.approvalNo)) {
       return { ok: false as const, error: "결제 결과를 확인 중입니다. 잠시 후 주문내역을 확인해 주세요." };
+    }
+    if (await pendingCardForCart(tx, user.id, order.items)) {
+      return { ok: false as const, error: "같은 상품의 카드결제가 진행 중입니다. 기존 주문을 확인해 주세요." };
     }
     const inventory = await lockAndValidateInventory(tx, order.items, order.id);
     if (!inventory.ok) {

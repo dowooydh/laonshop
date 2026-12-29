@@ -1,6 +1,7 @@
 import { prisma } from "@/lib/db";
 import { requireShopUser } from "@/lib/auth";
 import { isKspayRestLiveEnabled } from "@/lib/kspay/webfep";
+import { isLaonpayCardEnabled } from "@/lib/laonpay/card-client";
 import { isLaonpayBillingReady } from "@/lib/laonpay/billing-client";
 import { isBillingIntegrationAccount } from "@/lib/laonpay/billing-policy";
 import { resolveManualPaymentMode } from "@/lib/manual-payment-demo";
@@ -39,6 +40,7 @@ export default async function CheckoutPage() {
         user.email,
         isKspayRestLiveEnabled(),
       )}
+      laonpayCardEnabled={isLaonpayCardEnabled()}
       billingPaymentMethods={billingPaymentMethods}
       initial={{
         receiverName: lastOrder?.receiverName ?? user.name ?? "",

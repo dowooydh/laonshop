@@ -1,9 +1,11 @@
 "use server";
 
+import { redirect } from "next/navigation";
+import { syncCardOrder } from "@/lib/laonpay/card-order";
 import { requireShopAdmin } from "@/lib/auth";
 import { preparePaymentResolution, type PaymentResolution } from "@/lib/admin-order";
 import { prisma } from "@/lib/db";
-import { acquireTransactionLock } from "@/lib/order-guard";
+import { acquireTransactionLock, isLaonpayCardOrder } from "@/lib/order-guard";
 import { Prisma } from "@prisma/client";
 import { z } from "zod";
 
@@ -55,6 +57,9 @@ async function resolvePayment(
   resolution: PaymentResolution,
   confirmedMoid?: string,
 ): Promise<AdminPaymentState> {
+  if (isLaonpayCardOrder(orderId)) {
+    return { status: "error", message: "라온페이 카드결제는 라온페이의 승인 결과로만 확정합니다." };
+  }
   let result: { ok: true } | { ok: false; error: string } | null;
   try {
     result = await prisma.$transaction(async (tx) => {
@@ -166,4 +171,15 @@ export async function confirmPaymentFailedAction(
     { decision: "FAILED", reason: parsed.data.reason },
     parsed.data.confirmedMoid,
   );
+}
+
+// 브라우저가 돌아오지 않은 홀빅 주문도 관리자에게 수기 확정 권한을 주지 않고 대사한다.
+export async function refreshAdminCardOrderAction(orderId: string, page: number): Promise<never> {
+  await requireShopAdmin();
+  if (!isLaonpayCardOrder(orderId)) redirect("/admin/orders");
+  const order = await prisma.shopOrder.findUnique({ where: { id: orderId }, select: { userId: true } });
+  if (!order) redirect("/admin/orders");
+  const result = await syncCardOrder(orderId, order.userId);
+  const current = Number.isSafeInteger(page) && page > 0 && page <= 10000 ? page : 1;
+  redirect(`/admin/orders?page=${current}&cardRefresh=${result.status}&checkedOrderId=${orderId}#order-${orderId}`);
 }

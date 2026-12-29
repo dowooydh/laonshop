@@ -6,6 +6,7 @@ import { validateKspayApprovalBinding } from "@/lib/kspay/approval-validation";
 import { verifyKspayResultToken } from "@/lib/kspay/result-token";
 import {
   acquireTransactionLock,
+  isLaonpayCardOrder,
   lockAndValidateInventory,
   PAYMENT_PROCESSING_MARKER,
   shouldStartKspayApproval,
@@ -33,7 +34,7 @@ export async function POST(req: NextRequest) {
   }
 
   const base = process.env.SHOP_APP_URL ?? new URL(req.url).origin;
-  if (!orderId) return NextResponse.redirect(`${base}/`, 303);
+  if (!orderId || isLaonpayCardOrder(orderId)) return NextResponse.redirect(`${base}/`, 303);
 
   const prepared = await prisma.$transaction(async (tx) => {
     // 외부 승인 전에 처리 마커를 먼저 커밋한다. 병렬 callback과 timeout 뒤 재전송은 마커를
