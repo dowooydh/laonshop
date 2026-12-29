@@ -1,3 +1,5 @@
+import { Suspense } from "react";
+import Loading from "./loading";
 import "./globals.css";
 import type { Metadata } from "next";
 import Link from "next/link";
@@ -149,7 +151,8 @@ export default async function ShopLayout({ children }: { children: React.ReactNo
           </header>
 
           <main id="main" tabIndex={-1} className="mx-auto w-full max-w-6xl flex-1 px-4 py-8 focus:outline-none sm:px-6">
-            {children}
+            {/* 공통 헤더·푸터와 별도로 라우터의 첫 콘텐츠가 준비될 때까지 본문 경계를 유지한다. */}
+            <Suspense fallback={<Loading />}>{children}</Suspense>
           </main>
 
           {/* 카드사 심사 필수 — 사업자정보 + 정책 링크 */}

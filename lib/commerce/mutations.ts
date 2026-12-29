@@ -1,5 +1,6 @@
 import { prisma, Prisma } from "@/lib/db";
-import { acquireTransactionLock } from "@/lib/order-guard";
+import { acquireTransactionLock, isLaonpayCardOrder } from "@/lib/order-guard";
+import { syncCardOrder } from "@/lib/laonpay/card-order";
 import { z } from "zod";
 import { getCommerceReadiness } from "./queries";
 import { COMMERCE_PREPARING_MESSAGE, canFulfilOrder, isMissingCommerceTable, validShipmentInput, type CommerceActionState } from "./policy";
@@ -59,17 +60,59 @@ async function adminAndOrder(tx: Prisma.TransactionClient, actorUserId: string, 
   return { order } as const;
 }
 
+const shipmentCheckSelect = {
+  id: true, userId: true, moid: true, status: true, totalAmount: true,
+  pgTrno: true, approvalNo: true, paidAt: true, updatedAt: true,
+  shipment: { select: { id: true } },
+} as const;
+type CheckedSale = Prisma.ShopOrderGetPayload<{ select: typeof shipmentCheckSelect }>;
+
+// 최초 발송 직전, 송장 트랜잭션과 별개로 이미 승인된 주문만 조회한다.
+// 라온페이에서 먼저 취소된 건은 발송을 거절해도 취소 대사 결과가 남아야 한다.
+async function checkCardShipment(actorUserId: string, orderId: string): Promise<
+  { error: string } | { checked: CheckedSale | null }
+> {
+  if (!isLaonpayCardOrder(orderId)) return { checked: null };
+  const admin = await prisma.shopUser.findFirst({
+    where: { id: actorUserId, role: "ADMIN", deletedAt: null }, select: { id: true },
+  });
+  if (!admin) return { error: "관리자 권한을 확인해 주세요." };
+  const order = await prisma.shopOrder.findUnique({ where: { id: orderId }, select: shipmentCheckSelect });
+  if (!order || !canFulfilOrder(order) || !order.pgTrno || !order.approvalNo) {
+    return { error: "결제 완료된 실제 주문에만 배송을 기록할 수 있습니다." };
+  }
+  if (order.shipment) return { checked: null };
+  const result = await syncCardOrder(order.id, order.userId);
+  if (result.status === "CANCELED") return { error: "라온페이에서 취소된 주문입니다. 발송하지 마세요." };
+  if (result.status !== "PAID" || result.newlyPaid) {
+    return { error: "라온페이에서 결제 완료를 확인하지 못했습니다. 발송 전에 다시 조회해 주세요." };
+  }
+  return { checked: order };
+}
+
 export async function recordShipment(actorUserId: string, input: unknown): Promise<CommerceActionState> {
   const parsed = shipmentSchema.safeParse(input);
   if (!parsed.success) return errorState(parsed.error.issues[0]?.message ?? "배송 정보를 확인해 주세요.");
   if (!(await getCommerceReadiness()).ready) return errorState(COMMERCE_PREPARING_MESSAGE);
   const data = parsed.data;
   try {
+    const check = await checkCardShipment(actorUserId, data.orderId);
+    if ("error" in check) return errorState(check.error);
     return await prisma.$transaction(async (tx) => {
       const result = await adminAndOrder(tx, actorUserId, data.orderId);
       if ("error" in result) return errorState(result.error);
       const { order } = result;
       const current = order.shipment;
+      // 관리자와 주문을 다시 읽고 잠근 뒤, 조회한 원승인과 지금 저장할 주문을 대조한다.
+      if (!current && isLaonpayCardOrder(data.orderId)) {
+        const before = check.checked;
+        if (
+          !before || order.id !== before.id || order.userId !== before.userId || order.moid !== before.moid ||
+          order.totalAmount !== before.totalAmount || order.pgTrno !== before.pgTrno ||
+          order.approvalNo !== before.approvalNo || order.paidAt?.getTime() !== before.paidAt?.getTime() ||
+          order.updatedAt.getTime() !== before.updatedAt.getTime()
+        ) return errorState("결제 확인 중 주문이 변경되었습니다. 발송 전에 주문을 다시 확인해 주세요.");
+      }
       if (current?.carrier === data.carrier && current.trackingNumber === data.trackingNumber) return { status: "success", message: "이미 등록된 송장입니다." };
       if (current?.status === "DELIVERED") return errorState("배송 완료된 송장은 변경할 수 없습니다.");
       if (current && data.note.length < 5) return errorState("송장 수정 사유를 5자 이상 입력해 주세요.");

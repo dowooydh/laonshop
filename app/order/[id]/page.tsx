@@ -80,9 +80,9 @@ export default async function OrderResultPage({
     billingCancelRefresh?: string;
   }>;
 }) {
-  const user = await requireShopUser();
   const { id } = await params;
   const { receipt, billingRefresh, billingCancelRefresh, laonpay, cardRefresh } = await searchParams;
+  const user = await requireShopUser(laonpay === "1" ? `/order/${id}?laonpay=1` : undefined);
   const order = await prisma.shopOrder.findFirst({
     where: { id, userId: user.id },
     include: { items: true },

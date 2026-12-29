@@ -37,11 +37,7 @@ export const LAONPAY_BILLING_PROCESSING_MARKER = "__LAONPAY_BILLING_PROCESSING__
 
 export const LAONPAY_CARD_PROCESSING_MARKER = "__LAONPAY_CARD_PROCESSING__";
 
-// 기존 CUID 주문과 별도 네임스페이스다. 승인 후 마커가 사라져도 PG 경로는 바뀌지 않는다.
-export function isLaonpayCardOrder(orderId: string): boolean {
-  return typeof orderId === "string" &&
-    /^lh[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(orderId);
-}
+export { isLaonpayCardOrder } from "./laonpay/card-id";
 
 export function isPaymentProcessingMarker(approvalNo: string | null): boolean {
   return approvalNo === PAYMENT_PROCESSING_MARKER ||

@@ -1,12 +1,15 @@
 import { prisma, type ShopUser } from "@/lib/db";
 import { notFound, redirect } from "next/navigation";
+import { safeLoginReturnTarget } from "./auth-redirect";
 import { getSession } from "./session";
 import { isSessionCredentialCurrent } from "./session-security";
 
 /** 로그인 필수 (주문/결제/마이페이지) — 미인증·탈퇴회원은 로그인으로 */
-export async function requireShopUser(): Promise<ShopUser> {
+export async function requireShopUser(returnTarget?: string): Promise<ShopUser> {
+  const next = safeLoginReturnTarget(returnTarget);
+  const login = next ? `/login?next=${encodeURIComponent(next)}` : "/login";
   const session = await getSession();
-  if (!session.userId) redirect("/login");
+  if (!session.userId) redirect(login);
   const user = await prisma.shopUser.findUnique({ where: { id: session.userId } });
   if (!user || user.deletedAt || !isSessionCredentialCurrent(session, user)) {
     // RSC 렌더 중에는 쿠키 수정이 금지라 destroy()가 throw할 수 있다(탈퇴회원 잔여 세션 등).
@@ -16,7 +19,7 @@ export async function requireShopUser(): Promise<ShopUser> {
     } catch {
       /* noop */
     }
-    redirect("/login");
+    redirect(login);
   }
   return user;
 }

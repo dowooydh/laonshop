@@ -17,7 +17,11 @@ const f = state.fixtures;
 const checks = [], consoleErrors = [], pageErrors = [], externalWrites = [], overlaps = [];
 let externalRequests = 0, selfHostedFontsLoaded = false;
 const deniedProviders = [], contexts = new Set();
-const check = (name, fn) => harness.check(name, fn, checks);
+const check = (name, fn) => harness.check(name, async () => {
+  await fn();
+  // Keep the exact first failing step in commerce-progress as well as the final assertion.
+  assert.deepEqual(pageErrors, []);
+}, checks);
 async function context(role) {
   const ctx = await harness.configure(await browser.newContext({ viewport: { width: 1280, height: 960 }, reducedMotion: "reduce" }));
   contexts.add(ctx);
@@ -93,6 +97,12 @@ try {
     await page.goto(`${base}/order/${f.orders.delivered.id}/statement`, { waitUntil: "networkidle" });
     assert.equal(new URL(page.url()).pathname, "/login"); assert.equal(await page.getByText(f.orders.delivered.moid).count(), 0);
     await page.goto(`${base}/admin/orders`, { waitUntil: "networkidle" }); assert.equal(new URL(page.url()).pathname, "/login");
+    const target = "/order/lh00000000-0000-4000-a000-000000000001?laonpay=1";
+    await page.goto(base + target, { waitUntil: "networkidle" });
+    assert.equal(new URL(page.url()).pathname, "/login");
+    assert.equal(await page.locator('input[name="next"]').getAttribute("value"), target);
+    assert.equal(await page.locator('input[type="password"]').count(), 1);
+    assert.equal(await page.getByText(f.orders.delivered.moid).count(), 0);
   });
   await guest.close();
 
@@ -109,6 +119,38 @@ try {
     const foreign = await other.request.get(`${base}/order/${f.orders.delivered.id}/statement`); const foreignBody = await foreign.text();
     assert.ok(foreign.status() === 404 || foreignBody.includes("NEXT_HTTP_ERROR_FALLBACK;404")); assert.equal(foreignBody.includes(f.orders.delivered.moid), false);
     const deniedAdmin = await buyer.request.get(`${base}/admin/orders`); const deniedBody = await deniedAdmin.text(); assert.ok(deniedAdmin.status() === 404 || deniedBody.includes("NEXT_HTTP_ERROR_FALLBACK;404"));
+    // In preview no partner transport is configured. A return should check this order once,
+    // keep the reservation and present no second payment path, including on a small screen.
+    const cardId = "lh00000000-0000-4000-a000-000000000001";
+    const cardPath = `/order/${cardId}`;
+    const card = await db.shopOrder.create({ data: {
+      id: cardId, userId: f.users.buyer, moid: "QACARDRETURN001", totalAmount: 11000,
+      status: "PENDING", approvalNo: "__LAONPAY_CARD_PROCESSING__",
+      items: { create: { productId: f.productId, name: "격리 카드 주문", price: 11000, qty: 1, size: "M" } },
+    } });
+    const forbidden = await other.request.get(base + cardPath + "?laonpay=1");
+    const forbiddenBody = await forbidden.text();
+    assert.ok(forbidden.status() === 404 || forbiddenBody.includes("NEXT_HTTP_ERROR_FALLBACK;404"));
+    assert.equal(forbiddenBody.includes(card.moid), false);
+    let checksSent = 0;
+    const cardPage = await buyer.newPage(); collect(cardPage);
+    await cardPage.setViewportSize({ width: 320, height: 800 });
+    cardPage.on("request", req => {
+      if (req.method() === "POST" && new URL(req.url()).pathname === cardPath) checksSent++;
+    });
+    await cardPage.goto(base + cardPath + "?laonpay=1", { waitUntil: "domcontentloaded" });
+    await cardPage.waitForURL(base + cardPath + "?cardRefresh=UNKNOWN", { waitUntil: "networkidle" });
+    assert.equal(checksSent, 1);
+    assert.equal(await cardPage.getByRole("heading", { name: "결제 결과를 확인하고 있습니다" }).count(), 1);
+    assert.equal(await cardPage.getByRole("button", { name: "결제 상태 조회" }).count(), 1);
+    assert.equal(await cardPage.getByRole("button", { name: /이어 열기|다시 결제/ }).count(), 0);
+    assert.ok(await cardPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    const retained = await db.shopOrder.findUniqueOrThrow({ where: { id: card.id } });
+    assert.equal(retained.status, "PENDING");
+    assert.equal(retained.approvalNo, card.approvalNo);
+    assert.equal(retained.paidAt, null);
+    assert.equal(retained.pgTrno, null);
+    await cardPage.close();
   });
   for (const [key, delivered] of [["browserReview", true], ["browserShipping", false]]) {
     const id = `qa-browser-${key}-${Date.now()}`;

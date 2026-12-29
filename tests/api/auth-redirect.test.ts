@@ -37,3 +37,14 @@ test("외부·중복·추가 query 로그인 복귀는 fail-closed 처리한다"
     assert.equal(safeLoginReturnTarget(target), null, target);
   }
 });
+
+test("일반 카드 로그인 복귀는 원주문 조회만 허용하고 결과값이나 다른 주소를 받지 않는다", () => {
+  const order = "/order/lh00000000-0000-4000-a000-000000000001";
+  const target = order + "?laonpay=1";
+  assert.equal(safeLoginReturnTarget(target), target);
+  for (const path of [
+    order, order + "?receipt=1", order + "?laonpay=0", target + "&laonpay=1",
+    target + "&cardRefresh=PAID", target + "#fragment", target.replace("lh", "legacy"),
+    target.replace("-4000-", "-2000-"), "//example.invalid" + target,
+  ]) assert.equal(safeLoginReturnTarget(path), null);
+});
