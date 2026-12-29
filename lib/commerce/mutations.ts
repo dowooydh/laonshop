@@ -52,9 +52,14 @@ export async function createVerifiedReview(userId: string, input: unknown): Prom
 async function adminAndOrder(tx: Prisma.TransactionClient, actorUserId: string, orderId: string): Promise<
   { error: string } | { order: Prisma.ShopOrderGetPayload<{ include: { shipment: true } }> }
 > {
-  const actor = await tx.shopUser.findFirst({ where: { id: actorUserId, role: "ADMIN", deletedAt: null }, select: { id: true } });
-  if (!actor) return { error: "관리자 권한을 확인해 주세요." } as const;
   await lockOrder(tx, orderId);
+  // 주문 잠금 대기 중 철회된 권한을 반영하고, 송장·이력 저장까지 동일한 권한을 유지한다.
+  const [actor] = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+    SELECT "id" FROM "ShopUser"
+    WHERE "id" = ${actorUserId} AND "role" = 'ADMIN' AND "deletedAt" IS NULL
+    FOR SHARE
+  `);
+  if (!actor) return { error: "관리자 권한을 확인해 주세요." } as const;
   const order = await tx.shopOrder.findUnique({ where: { id: orderId }, include: { shipment: true } });
   if (!order || !canFulfilOrder(order)) return { error: "결제 완료된 실제 주문에만 배송을 기록할 수 있습니다." } as const;
   return { order } as const;

@@ -45,6 +45,7 @@ function harness() {
     remote: { status: "READY", checkoutUrl: sellerUrl } as Partial<CardOrderResult>,
     postError: null as null | object, getError: null as null | object,
     admin: true, shipments: 0, events: 0, inTransaction: false, queriedInTransaction: false,
+    onAuth: undefined as ((target?: string) => void) | undefined,
     onGet: undefined as (() => void) | undefined, onOrderLock: undefined as (() => void) | undefined,
   };
   const result = () => ({ ok: true, data: {
@@ -99,7 +100,14 @@ function harness() {
   };
   const tx = {
     shopOrder, shopUser,
-    async $queryRaw() { state.onOrderLock?.(); return []; },
+    async $queryRaw({ text, args }: { text: string; args: unknown[] }) {
+      if (text.includes('FROM "ShopUser"')) {
+        assert.match(text, /FOR SHARE/);
+        return state.admin && args[0] === "admin_001" ? [{ id: args[0] }] : [];
+      }
+      state.onOrderLock?.();
+      return [];
+    },
     shopShipment: {
       async create({ data }: { data: { orderId: string; userId: string; carrier: string; trackingNumber: string } }) {
         assert.equal(data.orderId, order.id);
@@ -121,9 +129,12 @@ function harness() {
     try { return await fn(tx); } finally { state.inTransaction = false; release(); }
   } };
   const modules: Record<string, unknown> = {
-    "@/lib/db": { prisma, Prisma: { sql: () => ({}) } },
+    "@/lib/db": { prisma, Prisma: { sql: (parts: TemplateStringsArray, ...args: unknown[]) => ({ text: parts.join("?"), args }) } },
     "./policy": commercePolicy, "./queries": { getCommerceReadiness: async () => ({ ready: true }) },
-    "@/lib/auth": { requireShopUser: async () => ({ id: "buyer_001", email: "isolated@example.test" }) },
+    "@/lib/auth": { requireShopUser: async (target?: string) => {
+      state.onAuth?.(target);
+      return { id: "buyer_001", email: "isolated@example.test" };
+    } },
     "@/lib/kspay": { getPgProvider: () => { state.kspays++; throw new Error("unexpected KSPAY"); } },
     "@/lib/kspay/webfep": { isKspayRestLiveEnabled: () => false },
     "@/lib/kspay/result-token": {}, "@/lib/format": {}, "@/lib/billing": billing,
@@ -154,6 +165,16 @@ function harness() {
   });
   return { order, state, calls, cards, checkout, actions, ship, sync: () => cards.syncCardOrder(order.id, "buyer_001") };
 }
+
+test("결제 재개·조회 도중 세션이 끝나면 원주문 조회 주소만 로그인으로 전달한다", async () => {
+  const h = harness();
+  const targets: string[] = [];
+  h.state.onAuth = (target) => { targets.push(target ?? ""); throw new Error("RELOGIN"); };
+  await assert.rejects(h.actions.refreshCardOrderFormAction(h.order.id), /RELOGIN/);
+  await assert.rejects(h.actions.continueCardOrderFormAction(h.order.id), /RELOGIN/);
+  assert.deepEqual(targets, Array(2).fill(`/order/${h.order.id}?laonpay=1`));
+  assert.equal(h.state.gets + h.state.posts + h.state.writes + h.state.kspays, 0);
+});
 
 test("신규 카드만 서버 금액·주문 생성시각 기준 일회용 링크를 쓰고, 같은 주문 재진입은 조회로 회수", async () => {
   const h = harness();
@@ -346,6 +367,10 @@ test("조회 중 관리자 권한 철회나 발송 잠금 전 취소·구매자�
   assert.equal((await revoked.ship()).status, "error");
   assert.equal(revoked.state.gets, 1);
   assert.equal(revoked.state.shipments + revoked.state.events, 0);
+  const revokedOnLock = paidShipment();
+  revokedOnLock.state.onOrderLock = () => { revokedOnLock.state.admin = false; };
+  assert.equal((await revokedOnLock.ship()).status, "error");
+  assert.equal(revokedOnLock.state.shipments + revokedOnLock.state.events, 0);
   for (const change of [
     { status: "CANCEL_REQUESTED" }, { userId: "other_buyer" }, { pgTrno: "other_payment" },
     { totalAmount: 2000 }, { updatedAt: new Date(now.getTime() + 1000) },

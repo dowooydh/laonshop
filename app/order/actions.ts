@@ -1286,15 +1286,15 @@ export async function refreshBillingChargeStatusFormAction(
 
 // 브라우저는 주문 ID만 전달한다. 로그인한 주문자의 원장과 서버 간 조회로만 결과를 반영한다.
 export async function refreshCardOrderFormAction(orderId: string): Promise<never> {
-  const user = await requireShopUser();
   if (!isLaonpayCardOrder(orderId)) redirect("/mypage");
+  const user = await requireShopUser(`/order/${orderId}?laonpay=1`);
   const result = await syncCardOrder(orderId, user.id);
   redirect(cardStatusPath(orderId, result));
 }
 
 export async function continueCardOrderFormAction(orderId: string): Promise<never> {
-  const user = await requireShopUser();
   if (!isLaonpayCardOrder(orderId)) redirect("/mypage");
+  const user = await requireShopUser(`/order/${orderId}?laonpay=1`);
   redirect(await cardCheckoutDestination(orderId, user.id, "CONTINUE"));
 }
 
