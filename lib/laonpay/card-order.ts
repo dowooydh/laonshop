@@ -9,7 +9,6 @@ import {
   PENDING_RESERVATION_MINUTES,
   type RequestedOrderItem,
 } from "@/lib/order-guard";
-import { calculateOrderAmount } from "./billing-policy";
 import {
   createCardOrder,
   getCardOrder,
@@ -79,6 +78,16 @@ function requestFor(order: Order): CardOrderRequest {
   };
 }
 
+// 주문 저장 시 재고 검사와 동일하게 유료 상품에 함께 담긴 0원 상품을 허용한다.
+function matchesTotal(order: Order): boolean {
+  let total = 0;
+  for (const { price, qty } of order.items) {
+    if (!Number.isSafeInteger(price) || price < 0 || !Number.isInteger(qty) || qty < 1 || qty > 99) return false;
+    total += price * qty;
+  }
+  return Number.isSafeInteger(total) && total >= 1000 && total <= 2147483647 && total === order.totalAmount;
+}
+
 function pending(order: Order): boolean {
   return order.status === "PENDING" && !order.paidAt && !order.pgTrno &&
     order.approvalNo === LAONPAY_CARD_PROCESSING_MARKER;
@@ -96,7 +105,7 @@ async function applyResult(
     const current = await tx.shopOrder.findFirst({ where, select: orderSelect });
     if (
       !current || current.totalAmount !== input.amount ||
-      calculateOrderAmount(current.items) !== input.amount ||
+      !matchesTotal(current) ||
       requestFor(current).expiresAt !== input.expiresAt
     ) return UNKNOWN;
 
@@ -152,7 +161,7 @@ type CardOutcome = CardSync & { checkoutUrl?: string };
 async function reconcile(orderId: string, userId: string, mode: CardOperation): Promise<CardOutcome> {
   if (!isLaonpayCardOrder(orderId) || !userId) return UNKNOWN;
   const order = await prisma.shopOrder.findFirst({ where: { id: orderId, userId }, select: orderSelect });
-  if (!order || calculateOrderAmount(order.items) !== order.totalAmount) return UNKNOWN;
+  if (!order || !matchesTotal(order)) return UNKNOWN;
   if (order.status === "CANCELED" || order.status === "FAILED") return { status: order.status };
   if (!pending(order) && !["PAID", "CANCEL_REQUESTED"].includes(order.status)) return UNKNOWN;
 

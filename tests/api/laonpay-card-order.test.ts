@@ -224,3 +224,18 @@ test("단순 만료나 404로 예약을 풀지 않고 원격 생성 잠금 안�
   assert.equal(h.order.approvalNo, null);
   assert.equal(h.state.writes, 1);
 });
+
+test("유료 상품과 0원 상품을 함께 담아도 원금으로 조회하며 음수나 잘못된 수량은 전송하지 않는다", async () => {
+  const h = harness();
+  const gift = { ...h.order.items[0], productId: "gift", name: "증정품", price: 0 };
+  h.order.items.push(gift);
+  assert.equal((await h.sync()).status, "READY");
+  gift.qty = 0;
+  assert.equal((await h.sync()).status, "UNKNOWN");
+  gift.qty = 1;
+  gift.price = -1;
+  h.order.items[0].price = 1001;
+  assert.equal((await h.sync()).status, "UNKNOWN");
+  assert.equal(h.state.gets, 1);
+  assert.equal(h.state.posts, 0);
+});
