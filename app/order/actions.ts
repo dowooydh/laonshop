@@ -1296,10 +1296,14 @@ export async function refreshCardOrderFormAction(orderId: string): Promise<never
   redirect(await refreshCardOrderAction(orderId));
 }
 
-export async function continueCardOrderFormAction(orderId: string): Promise<never> {
+export async function continueCardOrderAction(orderId: string): Promise<string> {
   if (!isLaonpayCardOrder(orderId)) redirect("/mypage");
   const user = await requireShopUser(`/order/${orderId}?laonpay=1`);
-  redirect(await cardCheckoutDestination(orderId, user.id, "CONTINUE"));
+  return cardCheckoutDestination(orderId, user.id, "CONTINUE");
+}
+
+export async function continueCardOrderFormAction(orderId: string): Promise<never> {
+  redirect(await continueCardOrderAction(orderId));
 }
 
 // ── 결제 재개 — 결제창이 닫혔거나 실패한 주문(PENDING/FAILED)을 같은 주문번호로 다시 결제 ──

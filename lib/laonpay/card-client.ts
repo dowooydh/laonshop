@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { isLaonpayCardOrder } from "@/lib/order-guard";
+import { cardCheckoutUrl } from "./card-id";
 import { cardPartnerConfig, signedPartnerTransport, type PartnerCallResult } from "./billing-client";
 
 export type CardOrderRequest = {
@@ -9,12 +10,11 @@ export type CardOrderRequest = {
   expiresAt: string;
 };
 const path = "/api/partner/v1/card-orders";
-const checkoutUrl = /^https:\/\/pay\.laonpay\.com\/pay\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const response = z.object({
   orderId: z.string().refine(isLaonpayCardOrder),
   amount: z.number().int().min(1000).max(2147483647),
   status: z.enum(["READY", "PENDING", "PAID", "FAILED", "CANCELED"]),
-  checkoutUrl: z.string().regex(checkoutUrl).nullable(),
+  checkoutUrl: z.string().regex(cardCheckoutUrl).nullable(),
   paymentId: z.string().regex(/^[A-Za-z0-9_-]{8,128}$/).nullable(),
   approvalNo: z.string().regex(/^[A-Za-z0-9]{1,20}$/).nullable(),
   paidAt: z.string().datetime().nullable(),

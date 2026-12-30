@@ -156,20 +156,52 @@ try {
 
     // A restored page must do a single status check, even with another submit
     // in the same turn. The preview has no credentials to issue a checkout URL.
-    const nextDocument = cardPage.waitForResponse(response =>
-      response.request().isNavigationRequest() && response.request().method() === "GET" &&
-      response.url() === base + cardPath + "?cardRefresh=UNKNOWN");
-    await notice.evaluate(form => {
+    async function expectUnknownAfter(submit) {
+      const previous = await cardPage.evaluate(() => performance.timeOrigin);
+      const nextDocument = cardPage.waitForResponse(response =>
+        response.request().isNavigationRequest() && response.request().method() === "GET" &&
+        response.url() === base + cardPath + "?cardRefresh=UNKNOWN");
+      await notice.evaluate(submit);
+      assert.equal((await nextDocument).status(), 200);
+      const loaded = await cardPage.waitForFunction(origin => performance.timeOrigin !== origin, previous);
+      await loaded.dispose();
+      await cardPage.waitForLoadState("networkidle");
+      assert.ok(await notice.getByRole("button", { name: "결제 상태 조회" }).isEnabled());
+      assert.equal(await notice.getByRole("button", { name: /이어 열기|다시 결제/ }).count(), 0);
+    }
+    await expectUnknownAfter(form => {
       window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
       form.requestSubmit();
     });
-    assert.equal((await nextDocument).status(), 200);
-    await cardPage.waitForLoadState("networkidle");
     assert.equal(checksSent, 2);
     await cardPage.goto(base + cardPath + "?cardRefresh=READY", { waitUntil: "domcontentloaded" });
     await cardPage.waitForURL(base + cardPath + "?cardRefresh=UNKNOWN", { waitUntil: "networkidle" });
     assert.equal(checksSent, 3);
     assert.equal(await cardPage.getByRole("button", { name: /이어 열기|다시 결제/ }).count(), 0);
+
+    // Only simulate the browser's prior READY lookup. The click goes to the
+    // real preview action, which must reject continuation and release the UI.
+    const simulatedLookup = async route => {
+      const request = route.request();
+      if (request.method() !== "POST") return route.fallback();
+      const response = await route.fetch({ maxRedirects: 0 });
+      const body = await response.text();
+      const pendingPath = cardPath + "?cardRefresh=UNKNOWN";
+      assert.ok(body.includes(pendingPath));
+      await route.fulfill({ response, body: body.replace(pendingPath, cardPath + "?cardRefresh=READY") });
+    };
+    const lookupUrl = base + cardPath + "?cardRefresh=UNKNOWN";
+    await cardPage.route(lookupUrl, simulatedLookup);
+    await notice.getByRole("button", { name: "결제 상태 조회" }).click();
+    await notice.getByRole("button", { name: "결제창 이어 열기" }).waitFor({ state: "visible" });
+    await cardPage.unroute(lookupUrl);
+    assert.equal(checksSent, 4);
+    await expectUnknownAfter(form => {
+      const button = form.querySelector("[data-continue-card]");
+      button.click();
+      button.click();
+    });
+    assert.equal(checksSent, 5);
     const retained = await db.shopOrder.findUniqueOrThrow({ where: { id: card.id } });
     assert.equal(retained.status, "PENDING");
     assert.equal(retained.approvalNo, card.approvalNo);
@@ -179,7 +211,7 @@ try {
     await go(cardPage, cardPath + "?cardRefresh=PENDING");
     assert.match(await notice.innerText(), /결제 링크가 만료됐습니다/);
     assert.equal(await cardPage.getByRole("button", { name: /이어 열기|다시 결제/ }).count(), 0);
-    assert.equal(checksSent, 3);
+    assert.equal(checksSent, 5);
     assert.equal((await db.shopOrder.findUniqueOrThrow({ where: { id: card.id } })).approvalNo, card.approvalNo);
     await cardPage.close();
   });

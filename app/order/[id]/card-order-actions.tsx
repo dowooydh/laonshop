@@ -3,8 +3,14 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useFormStatus } from "react-dom";
 import Link from "next/link";
+import { cardCheckoutUrl } from "@/lib/laonpay/card-id";
 import { Button } from "@/lib/ui/button";
-import { continueCardOrderFormAction, refreshCardOrderAction, refreshCardOrderFormAction } from "../actions";
+import {
+  continueCardOrderAction,
+  continueCardOrderFormAction,
+  refreshCardOrderAction,
+  refreshCardOrderFormAction,
+} from "../actions";
 
 function CardButtons({
   orderId,
@@ -65,7 +71,7 @@ export function CardOrderActions({
 }) {
   const form = useRef<HTMLFormElement>(null);
   const checked = useRef(false);
-  const checking = useRef(false);
+  const checking = useRef<symbol | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [failed, setFailed] = useState(lookupFailed);
   const [expired, setExpired] = useState(linkExpired);
@@ -79,34 +85,38 @@ export function CardOrderActions({
   }, [linkExpiresAt, expired]);
 
   async function checkStatus(event: FormEvent<HTMLFormElement>) {
-    checked.current = true;
-    const trigger = (event.nativeEvent as SubmitEvent).submitter;
-    if (checking.current) {
-      event.preventDefault();
-      return;
-    }
-    // React가 버튼을 비활성화하기 전 같은 프레임의 두 번째 제출도 막는다.
-    checking.current = true;
-    if (allowContinue && trigger?.hasAttribute("data-continue-card")) return;
     event.preventDefault();
+    checked.current = true;
+    // React가 버튼을 비활성화하기 전 같은 프레임의 두 번째 제출도 막는다.
+    if (checking.current) return;
+    const request = Symbol();
+    checking.current = request;
+    const trigger = (event.nativeEvent as SubmitEvent).submitter;
+    const opening = allowContinue && trigger?.hasAttribute("data-continue-card");
     setReady(false);
     setRefreshing(true);
     setFailed(false);
     try {
-      // 승인 대조 후에는 전환 대기에 의존하지 않고 서버가 반환한 원주문을 GET으로 연다.
-      const path = await refreshCardOrderAction(orderId);
+      const path = opening ? await continueCardOrderAction(orderId) : await refreshCardOrderAction(orderId);
+      if (checking.current !== request) return;
+      if (opening && cardCheckoutUrl.test(path)) {
+        window.location.replace(path);
+        return;
+      }
       const prefix = `/order/${encodeURIComponent(orderId)}?cardRefresh=`;
       if (!path.startsWith(prefix)) throw new Error("INVALID_ORDER_PATH");
       // 주소창·이전 탭의 상태는 신뢰하지 않는다. 방금 받은 본인 주문 조회 결과만 사용한다.
       if (linkExpiresAt !== null && (path === prefix + "READY" || path === prefix + "NOT_CREATED")) {
         setReady(true);
         setRefreshing(false);
-        checking.current = false;
+        checking.current = null;
         return;
       }
+      // 같은 상태로 돌아올 때도 새 문서에서 주문과 버튼 잠금을 갱신한다.
       window.location.replace(path);
     } catch {
-      checking.current = false;
+      if (checking.current !== request) return;
+      checking.current = null;
       setRefreshing(false);
       setFailed(true);
     }
@@ -122,7 +132,7 @@ export function CardOrderActions({
     // 뒤로가기로 복원된 화면은 예전 버튼과 제출 잠금까지 복원할 수 있다.
     function onPageShow(event: PageTransitionEvent) {
       if (!event.persisted) return;
-      checking.current = false;
+      checking.current = null;
       setReady(false);
       form.current?.requestSubmit();
     }
@@ -148,7 +158,7 @@ export function CardOrderActions({
                   : "결제창을 닫거나 뒤로 가도 카드 승인이 진행될 수 있습니다. 결과가 확인될 때까지 결제창을 다시 열 수 없습니다."}
               </p>
               <p>
-                새로 주문하지 말고 아래에서 결제 상태를 조회해 주세요. 계속 확인 중이면 5분 후에 다시 조회해 주세요.
+                새로 주문하지 말고 이 주문에서 결제 상태를 확인해 주세요. 결과가 나오지 않으면 5분 후에 다시 조회해 주세요.
               </p>
               <p>
                 승인 문자를 받았거나 확인이 지연되면 주문번호와 함께{" "}

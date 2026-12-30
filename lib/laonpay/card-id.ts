@@ -3,3 +3,6 @@ export function isLaonpayCardOrder(orderId: string): boolean {
   return typeof orderId === "string" &&
     /^lh[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(orderId);
 }
+
+// 서버 응답 검증과 브라우저 이동에 동일한 대상만 허용한다.
+export const cardCheckoutUrl = /^https:\/\/pay\.laonpay\.com\/pay\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
