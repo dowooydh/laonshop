@@ -10,7 +10,6 @@ import {
   normalizeLaonpayBillingOrderCardName,
 } from "@/lib/billing";
 import { ClearCartOnPaid, FinishCardCart, NewCartOrder } from "./clear-cart";
-import { isLaonpayCardEnabled } from "@/lib/laonpay/card-client";
 import { CardOrderActions } from "./card-order-actions";
 import { ShipmentInfo } from "@/components/shipment-info";
 import { CancelRequest } from "./cancel-request";
@@ -21,6 +20,7 @@ import {
   isLaonpayCardOrder,
   isPaymentProcessingMarker,
   LAONPAY_BILLING_PROCESSING_MARKER,
+  PENDING_RESERVATION_MINUTES,
 } from "@/lib/order-guard";
 import {
   refreshBillingCancelStatusFormAction,
@@ -124,9 +124,11 @@ export default async function OrderResultPage({
   const cardPending = cardOrder && order.status === "PENDING";
   const cardCancelRequested = cardOrder && order.status === "CANCEL_REQUESTED";
   const cardRefreshable = cardPending || cardCancelRequested || (cardOrder && paid);
-  // URL은 안내와 조회 계기로만 사용한다. 승인·취소 여부는 본인 주문의 서버 기록만 따른다.
-  const allowContinue = cardPending && laonpay !== "1" &&
-    (cardRefresh === "READY" || cardRefresh === "NOT_CREATED") && isLaonpayCardEnabled();
+  // 과거 복귀 URL도 다시 조회하는 계기로만 쓴다. 쿼리로 결제창을 활성화하지 않는다.
+  const checkLink = cardPending && (cardRefresh === "READY" || cardRefresh === "NOT_CREATED");
+  const cardLinkExpiresAt = cardPending
+    ? order.createdAt.getTime() + PENDING_RESERVATION_MINUTES * 60_000
+    : null;
   const processing = order.status === "PENDING" && (cardOrder || isPaymentProcessingMarker(order.approvalNo));
   const billingProcessing =
     !cardOrder && order.status === "PENDING" &&
@@ -229,8 +231,8 @@ export default async function OrderResultPage({
                   "취소 상태를 조회하지 못했습니다. 다시 취소하지 말고 고객센터에 문의해 주세요.",
               }
             : null;
-  const s = allowContinue
-    ? { eyebrow: "Payment Pending", heading: "결제 진행 상태를 확인해 주세요", tone: "warning" as const }
+  const s = cardPending
+    ? { eyebrow: "Payment Pending", heading: "카드 결제 상태를 확인해 주세요", tone: "warning" as const }
     : processing
       ? { eyebrow: "Payment Processing", heading: "결제 결과를 확인하고 있습니다", tone: "warning" as const }
       : STATUS[order.status] ?? STATUS.PENDING;
@@ -264,23 +266,13 @@ export default async function OrderResultPage({
 
       {cardRefreshable && (
         <div className="mt-5 space-y-3 rounded-[var(--radius-md)] border border-line bg-raised p-4">
-          {cardPending && (
-            <p role="status" className="break-keep text-step--1 leading-relaxed text-fg-muted">
-              {allowContinue
-                ? "같은 주문의 결제창을 이어서 열 수 있습니다. 열기 전에 결제 상태를 다시 확인합니다."
-                : "중복 결제를 막기 위해 새로 결제하지 말고 이 주문에서 결제 상태를 확인해 주세요."}
-            </p>
-          )}
-          {cardRefresh === "UNKNOWN" && (
-            <p role="alert" className="break-keep text-step--1 text-warning">
-              최신 상태를 확인하지 못했습니다. 잠시 후 다시 조회하거나 고객센터에 문의해 주세요.
-            </p>
-          )}
           <CardOrderActions
-            key={order.id}
+            key={`${order.id}:${order.status}:${cardRefresh ?? ""}:${laonpay ?? ""}`}
             orderId={order.id}
-            autoRefresh={laonpay === "1"}
-            allowContinue={allowContinue}
+            autoRefresh={laonpay === "1" || checkLink}
+            linkExpiresAt={cardLinkExpiresAt}
+            linkExpired={cardLinkExpiresAt !== null && cardLinkExpiresAt <= Date.now()}
+            lookupFailed={cardRefresh === "UNKNOWN"}
             cancelRequested={cardCancelRequested}
           />
         </div>

@@ -32,12 +32,16 @@ const orderSelect = {
 } as const;
 type Order = Prisma.ShopOrderGetPayload<{ select: typeof orderSelect }>;
 
-// 일반 카드 주문만 자동 대사한다. 미확정 주문의 시각이나 예약 마커는 바꾸지 않는다.
+// 결제창을 열거나 예약을 해제할 때에는 다른 결제·취소·배송 기록이 없어야 한다.
 const awaitingCard = {
   status: "PENDING", approvalNo: LAONPAY_CARD_PROCESSING_MARKER,
   paidAt: null, pgTrno: null, cardName: null, cancelRequestedAt: null, cancelReason: null,
   billingCharge: null, shipment: null,
 } satisfies Prisma.ShopOrderWhereInput;
+
+function pendingSnapshot(order: Order) {
+  return { AND: awaitingCard, moid: order.moid, updatedAt: order.updatedAt };
+}
 
 function cartKey(items: RequestedOrderItem[]): string {
   return JSON.stringify(mergeRequestedItems(items)
@@ -100,25 +104,26 @@ function pending(order: Order): boolean {
     order.approvalNo === LAONPAY_CARD_PROCESSING_MARKER;
 }
 
+function matchesRequest(order: Order, input: CardOrderRequest): boolean {
+  if (order.totalAmount !== input.amount || !matchesTotal(order)) return false;
+  const current = requestFor(order);
+  return current.expiresAt === input.expiresAt && current.goodsName === input.goodsName;
+}
+
 // 라온페이만 승인·취소를 실행한다. 브라우저 복귀 주소나 전달된 상태로 확정하지 않는다.
 // 재고는 원상품 수량을 수정하지 않고 order-guard가 주문 상태별로 합산한다.
 async function applyResult(
-  userId: string, input: CardOrderRequest, result: CardOrderResult, scheduled?: Order,
+  userId: string, input: CardOrderRequest, result: CardOrderResult, expectedPending?: Order,
 ): Promise<CardSync> {
   if (result.orderId !== input.orderId || result.amount !== input.amount) return UNKNOWN;
   return prisma.$transaction(async (tx): Promise<CardSync> => {
     await acquireTransactionLock(tx, `order:${input.orderId}`);
     const where = {
       id: input.orderId, userId,
-      ...(scheduled && { AND: awaitingCard, moid: scheduled.moid, updatedAt: scheduled.updatedAt }),
+      ...(expectedPending && pendingSnapshot(expectedPending)),
     };
     const current = await tx.shopOrder.findFirst({ where, select: orderSelect });
-    if (
-      !current || current.totalAmount !== input.amount ||
-      !matchesTotal(current) ||
-      requestFor(current).expiresAt !== input.expiresAt ||
-      requestFor(current).goodsName !== input.goodsName
-    ) return UNKNOWN;
+    if (!current || !matchesRequest(current, input)) return UNKNOWN;
 
     if (current.status === "CANCELED" || current.status === "FAILED") {
       return { status: current.status };
@@ -184,31 +189,42 @@ async function reconcile(orderId: string, userId: string, mode: CardOperation): 
   if (scheduled && (Date.now() < expires || !/^LP[A-F0-9]{30}$/.test(order.moid))) return UNKNOWN;
   const mayOpen = (mode === "CREATE" || mode === "CONTINUE") &&
     pending(order) && isLaonpayCardConfigured() && Date.now() < expires;
-  let posted = mode === "CREATE" && mayOpen;
-  let response = posted
+  let checkingExpiry = false;
+  let response = mode === "CREATE" && mayOpen
     ? await createCardOrder(input)
     : await getCardOrder(orderId);
   if (!response.ok && response.httpStatus === 404 && response.errorCode === "CARD_ORDER_NOT_FOUND" && pending(order)) {
-    // 유실된 생성 요청은 사용자가 재개를 선택한 경우에만 같은 식별자와 본문으로 회수한다.
-    // 만료 후 빈 원장은 조회 404만으로 확정하지 않고 생성과 동일한 잠금에서 만료를 대조한다.
-    if (!isLaonpayCardConfigured()) return UNKNOWN;
-    if (Date.now() < expires && mode === "CHECK") return { status: "NOT_CREATED" };
-    if (mode === "CREATE" || (!mayOpen && Date.now() < expires + EXPIRY_GRACE_MS)) return UNKNOWN;
-    posted = true;
+    // GET 도중 승인·취소가 반영되거나 링크가 만료될 수 있다. 처음 계산한 mayOpen을 재사용하지 않는다.
+    if (mode === "CREATE" || !isLaonpayCardConfigured()) return UNKNOWN;
+    const current = await prisma.shopOrder.findFirst({
+      where: { id: orderId, userId, ...pendingSnapshot(order) }, select: orderSelect,
+    });
+    if (!current || !pending(current) || !matchesRequest(current, input)) return UNKNOWN;
+    const now = Date.now();
+    if (now < expires) {
+      if (mode === "CHECK") return { status: "NOT_CREATED" };
+      if (mode !== "CONTINUE" || !mayOpen) return UNKNOWN;
+    } else {
+      if (now < expires + EXPIRY_GRACE_MS) return UNKNOWN;
+      checkingExpiry = true;
+    }
+    // 생성 유실 회수와 만료 대조 모두 원주문의 키와 본문만 사용한다.
     response = await createCardOrder(input);
   }
   if (!response.ok) {
-    if (posted && response.httpStatus === 409 && response.errorCode === "CARD_ORDER_EXPIRED" && Date.now() >= expires) {
+    // 만료 전에 보낸 생성·이어 열기의 늦은 409는 미승인 증거가 아니다.
+    if (checkingExpiry && response.httpStatus === 409 && response.errorCode === "CARD_ORDER_EXPIRED") {
       return applyResult(userId, input, {
         orderId, amount: input.amount, status: "FAILED", checkoutUrl: null,
         paymentId: null, approvalNo: null, paidAt: null, cardName: null,
-      }, scheduled ? order : undefined);
+      }, order);
     }
     return UNKNOWN;
   }
   // 취소 대사는 기존 권한과 원승인 확인 절차를 거친다.
   if (scheduled && response.data.status !== "FAILED" && response.data.status !== "PAID") return UNKNOWN;
-  const state = await applyResult(userId, input, response.data, scheduled ? order : undefined);
+  const needsReservation = scheduled || response.data.status === "READY" || response.data.status === "FAILED";
+  const state = await applyResult(userId, input, response.data, needsReservation ? order : undefined);
   if (mayOpen && state.status === "READY" && response.data.checkoutUrl) {
     return { status: "READY", checkoutUrl: response.data.checkoutUrl };
   }

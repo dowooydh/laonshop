@@ -46,7 +46,8 @@ function harness() {
     postError: null as null | object, getError: null as null | object,
     admin: true, shipments: 0, events: 0, inTransaction: false, queriedInTransaction: false,
     onAuth: undefined as ((target?: string) => void) | undefined,
-    onGet: undefined as (() => void) | undefined, onOrderLock: undefined as (() => void) | undefined,
+    onGet: undefined as (() => void) | undefined, onPost: undefined as (() => void) | undefined,
+    onOrderLock: undefined as (() => void) | undefined,
   };
   const result = () => ({ ok: true, data: {
     orderId: order.id, amount: 1000, paymentId: null, approvalNo: null, paidAt: null,
@@ -61,7 +62,12 @@ function harness() {
       state.onGet?.();
       return state.getError ?? result();
     },
-    createCardOrder: async (request: CardOrderRequest) => { state.posts++; calls.push(request); return state.postError ?? result(); },
+    createCardOrder: async (request: CardOrderRequest) => {
+      state.posts++;
+      calls.push(request);
+      state.onPost?.();
+      return state.postError ?? result();
+    },
   };
   let shipment: { id: string; carrier: string; trackingNumber: string; status: string } | null = null;
   const shopOrder = {
@@ -290,6 +296,54 @@ test("단순 만료나 404로 예약을 풀지 않고 원격 생성 잠금 안�
   assert.equal((await h.sync()).status, "FAILED");
   assert.equal(h.order.approvalNo, null);
   assert.equal(h.state.writes, 1);
+});
+
+test("조회 중 만료되거나 만료 전 생성이 늦게 거절돼도 예약을 해제하지 않는다", async (t) => {
+  const expires = now.getTime() + 30 * 60_000;
+  const clock = t.mock.method(Date, "now", () => expires - 1);
+  for (const boundary of ["get", "post", "create"]) {
+    const h = harness();
+    clock.mock.mockImplementation(() => expires - 1);
+    const advance = () => clock.mock.mockImplementation(() => expires + 1);
+    h.state.getError = noOrder;
+    h.state.postError = { ok: false, outcome: "REJECTED", httpStatus: 409, errorCode: "CARD_ORDER_EXPIRED" };
+    if (boundary === "get") h.state.onGet = advance;
+    else h.state.onPost = advance;
+    const mode = boundary === "create" ? "CREATE" : "CONTINUE";
+    const path = await h.cards.cardCheckoutDestination(h.order.id, h.order.userId, mode);
+    assert.equal(path, `/order/${h.order.id}?cardRefresh=UNKNOWN`);
+    assert.equal(h.state.posts, boundary === "get" ? 0 : 1);
+    assert.equal(h.state.writes, 0);
+    assert.equal(h.order.approvalNo, guard.LAONPAY_CARD_PROCESSING_MARKER);
+  }
+});
+
+test("준비 조회 뒤 승인 대기·만료·취소 또는 다른 구매자의 주문이면 이전 버튼으로 열지 않는다", async () => {
+  for (const change of ["pending", "expired", "canceled", "other", "disabled"]) {
+    const h = harness();
+    assert.equal((await h.sync()).status, "READY");
+    if (change === "pending") h.state.remote = { status: "PENDING" };
+    if (change === "expired") h.order.createdAt = new Date(Date.now() - 31 * 60_000);
+    if (change === "canceled") h.state.onGet = () => { h.order.status = "CANCELED"; };
+    if (change === "disabled") h.state.enabled = false;
+    const actor = change === "other" ? "other_user" : h.order.userId;
+    const path = await h.cards.cardCheckoutDestination(h.order.id, actor, "CONTINUE");
+    assert.match(path, /^\/order\/.+\?cardRefresh=(PENDING|UNKNOWN|CANCELED)$/);
+    assert.equal(h.state.posts + h.state.writes + h.state.kspays, 0);
+    assert.equal(h.state.gets, change === "other" ? 1 : 2);
+  }
+});
+
+test("링크 유실 응답보다 승인이 먼저 반영되면 원주문 생성도 재전송하지 않는다", async () => {
+  const h = harness();
+  h.state.getError = noOrder;
+  h.state.onGet = () => {
+    Object.assign(h.order, { status: "PAID", paidAt: now, pgTrno: evidence.paymentId, approvalNo: evidence.approvalNo });
+  };
+  const path = await h.cards.cardCheckoutDestination(h.order.id, h.order.userId, "CONTINUE");
+  assert.equal(path, `/order/${h.order.id}?cardRefresh=UNKNOWN`);
+  assert.equal(h.state.posts + h.state.writes, 0);
+  assert.equal(h.order.status, "PAID");
 });
 
 test("유료 상품과 0원 상품을 함께 담아도 원금으로 조회하며 음수나 잘못된 수량은 전송하지 않는다", async () => {

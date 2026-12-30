@@ -145,15 +145,42 @@ try {
     await cardPage.getByRole("button", { name: "결제 상태 조회" }).waitFor({ state: "visible" });
     assert.ok(await cardPage.getByRole("button", { name: "결제 상태 조회" }).isEnabled());
     assert.equal(checksSent, 1);
-    assert.equal(await cardPage.getByRole("heading", { name: "결제 결과를 확인하고 있습니다" }).count(), 1);
+    assert.equal(await cardPage.getByRole("heading", { name: "카드 결제 상태를 확인해 주세요" }).count(), 1);
     assert.equal(await cardPage.getByRole("button", { name: "결제 상태 조회" }).count(), 1);
     assert.equal(await cardPage.getByRole("button", { name: /이어 열기|다시 결제/ }).count(), 0);
+    const notice = cardPage.locator("main form").filter({ hasText: "결제 상태 조회" });
+    assert.match(await notice.innerText(), /뒤로 가도 카드 승인이 진행될 수 있습니다/);
+    assert.match(await notice.innerText(), /5분 후/);
+    assert.equal(await notice.getByRole("link", { name: "고객센터" }).getAttribute("href"), "/support");
     assert.ok(await cardPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+
+    // A restored page must do a single status check, even with another submit
+    // in the same turn. The preview has no credentials to issue a checkout URL.
+    const nextDocument = cardPage.waitForResponse(response =>
+      response.request().isNavigationRequest() && response.request().method() === "GET" &&
+      response.url() === base + cardPath + "?cardRefresh=UNKNOWN");
+    await notice.evaluate(form => {
+      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+      form.requestSubmit();
+    });
+    assert.equal((await nextDocument).status(), 200);
+    await cardPage.waitForLoadState("networkidle");
+    assert.equal(checksSent, 2);
+    await cardPage.goto(base + cardPath + "?cardRefresh=READY", { waitUntil: "domcontentloaded" });
+    await cardPage.waitForURL(base + cardPath + "?cardRefresh=UNKNOWN", { waitUntil: "networkidle" });
+    assert.equal(checksSent, 3);
+    assert.equal(await cardPage.getByRole("button", { name: /이어 열기|다시 결제/ }).count(), 0);
     const retained = await db.shopOrder.findUniqueOrThrow({ where: { id: card.id } });
     assert.equal(retained.status, "PENDING");
     assert.equal(retained.approvalNo, card.approvalNo);
     assert.equal(retained.paidAt, null);
     assert.equal(retained.pgTrno, null);
+    await db.shopOrder.update({ where: { id: card.id }, data: { createdAt: new Date(Date.now() - 31 * 60_000) } });
+    await go(cardPage, cardPath + "?cardRefresh=PENDING");
+    assert.match(await notice.innerText(), /결제 링크가 만료됐습니다/);
+    assert.equal(await cardPage.getByRole("button", { name: /이어 열기|다시 결제/ }).count(), 0);
+    assert.equal(checksSent, 3);
+    assert.equal((await db.shopOrder.findUniqueOrThrow({ where: { id: card.id } })).approvalNo, card.approvalNo);
     await cardPage.close();
   });
   for (const [key, delivered] of [["browserReview", true], ["browserShipping", false]]) {

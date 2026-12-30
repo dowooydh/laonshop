@@ -14,7 +14,7 @@ export async function checkCardReservations(db, userId) {
   }
 
   const guard = await import("../../lib/order-guard.ts");
-  const { pendingCardForCart } = await import("../../lib/laonpay/card-order.ts");
+  const { cardCheckoutDestination, pendingCardForCart, syncCardOrder } = await import("../../lib/laonpay/card-order.ts");
   const { NextRequest } = await import("next/server.js");
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const bearer = randomBytes(32).toString("hex");
@@ -35,6 +35,7 @@ export async function checkCardReservations(db, userId) {
     return pendingCardForCart(tx, userId, [{ productId: product.id, qty: 1, size }]);
   });
   const error = (status, code) => Response.json({ error: { code, message: "격리 응답" } }, { status });
+  let recentReply = () => ({ status: "PENDING" });
 
   try {
     const fixtures = [
@@ -94,6 +95,7 @@ export async function checkCardReservations(db, userId) {
         if (which === "missing" || which === "unavailable") return error(404, "CARD_ORDER_NOT_FOUND");
         const result = { orderId, amount: product.price, status: "FAILED", checkoutUrl: null,
           paymentId: null, approvalNo: null, cardName: null, paidAt: null };
+        if (which === "recent") Object.assign(result, await recentReply());
         if (which === "waiting") result.status = "PENDING";
         if (which === "wrongAmount") result.amount += 1;
         if (which === "paid") Object.assign(result, {
@@ -152,6 +154,53 @@ export async function checkCardReservations(db, userId) {
     assert.ok(!calls.includes("paid") && !calls.includes("failed"));
     assert.deepEqual(badCalls, []);
     assert.deepEqual(await snapshot(), after);
+
+    // The fresh order was excluded from both cron runs. Two clicks and a return
+    // from the old window must only read its status and retain its reservation.
+    calls.length = 0;
+    const recent = get(after, "recent");
+    const resume = () => cardCheckoutDestination(recent.id, userId, "CONTINUE");
+    const refresh = () => syncCardOrder(recent.id, userId);
+    const [first, second, returned] = await Promise.all([resume(), resume(), refresh()]);
+    assert.equal(first, `/order/${recent.id}?cardRefresh=PENDING`);
+    assert.equal(second, first);
+    assert.deepEqual(returned, { status: "PENDING" });
+    assert.deepEqual(calls, ["recent", "recent", "recent"]);
+    assert.deepEqual(badCalls, []);
+    assert.deepEqual(await snapshot(), after);
+    assert.equal(await blockedBy("3XL"), recent.id);
+    assert.equal(await available(2), true);
+    assert.equal(await available(3), false);
+
+    const approval = {
+      paymentId: "qa_return_ref", approvalNo: "12345679", paidAt: old(2).toISOString(), cardName: "격리 카드",
+    };
+    for (const status of ["PAID", "CANCELED"]) {
+      // While an old GET is in flight, finish a newer signed lookup and commit
+      // its result before delivering the stale reply. No timing sleeps required.
+      let committed;
+      recentReply = async () => {
+        recentReply = () => ({ status, ...approval });
+        assert.equal((await refresh()).status, status);
+        committed = await snapshot();
+        return { status: "PENDING" };
+      };
+      const late = await refresh();
+      assert.deepEqual(badCalls, []);
+      assert.ok(late.status === "UNKNOWN" || late.status === status);
+      const current = get(committed, "recent");
+      assert.deepEqual(current, {
+        ...recent, status, pgTrno: approval.paymentId, approvalNo: approval.approvalNo,
+        paidAt: new Date(approval.paidAt), cardName: approval.cardName, updatedAt: current.updatedAt,
+      });
+      assert.deepEqual(await snapshot(), committed);
+      assert.equal(await blockedBy("3XL"), undefined);
+      const remaining = status === "PAID" ? 2 : 3;
+      assert.equal(await available(remaining), true);
+      assert.equal(await available(remaining + 1), false);
+    }
+    assert.deepEqual(calls, Array(7).fill("recent"));
+    assert.equal(await db.shopOrderItem.count({ where: { productId: product.id } }), fixtures.length);
     assert.equal((await db.product.findUniqueOrThrow({ where: { id: product.id } })).stock, product.stock);
   } finally {
     globalThis.fetch = original;
