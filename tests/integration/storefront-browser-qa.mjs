@@ -38,7 +38,32 @@ async function context(role) {
   });
   return ctx;
 }
-function collect(page) { page.on("pageerror", e => pageErrors.push(e.message)); page.on("console", m => { if (m.type() === "error") consoleErrors.push(m.text()); }); }
+// Record only resource classes. A failed catalog image must not hide a failed order action.
+const failedResources = { remoteImageProxy: 0, localImageProxy: 0, cardOrder: 0, other: 0 };
+const networkFailures = { external: 0, cardOrder: 0, other: 0 };
+function collect(page) {
+  page.on("pageerror", e => pageErrors.push(e.message));
+  page.on("console", m => { if (m.type() === "error") consoleErrors.push(m.text()); });
+  page.on("requestfailed", request => {
+    if (request.failure()?.errorText !== "net::ERR_FAILED") return;
+    if (!requestDisposition(request.url(), request.method()).local) networkFailures.external++;
+    else if (new URL(request.url()).pathname.startsWith("/order/lh")) networkFailures.cardOrder++;
+    else networkFailures.other++;
+  });
+  page.on("response", response => {
+    if (response.status() < 500) return;
+    const url = new URL(response.url());
+    if (url.pathname === "/_next/image") {
+      const source = url.searchParams.get("url") ?? "";
+      if (source.startsWith("https://")) failedResources.remoteImageProxy++;
+      else failedResources.localImageProxy++;
+    } else if (url.pathname.startsWith("/order/lh")) {
+      failedResources.cardOrder++;
+    } else {
+      failedResources.other++;
+    }
+  });
+}
 async function go(page, path) { const response = await page.goto(`${base}${path}`, { waitUntil: "networkidle" }); assert.ok(response && response.status() < 400, `${path}: ${response?.status()}`); await harness.fontsReady(page); }
 async function replay(ctx, captured) {
   return ctx.request.post(captured.url, { headers: { "Next-Action": captured.action, "Content-Type": captured.contentType, Origin: base }, data: captured.body });
@@ -133,10 +158,16 @@ try {
     assert.ok(forbidden.status() === 404 || forbiddenBody.includes("NEXT_HTTP_ERROR_FALLBACK;404"));
     assert.equal(forbiddenBody.includes(card.moid), false);
     let checksSent = 0;
+    const cardResponses = [];
     const cardPage = await buyer.newPage(); collect(cardPage);
     await cardPage.setViewportSize({ width: 320, height: 800 });
     cardPage.on("request", req => {
       if (req.method() === "POST" && new URL(req.url()).pathname === cardPath) checksSent++;
+    });
+    cardPage.on("response", response => {
+      if (new URL(response.url()).pathname === cardPath && response.request().method() === "POST") {
+        cardResponses.push(response.status());
+      }
     });
     await cardPage.goto(base + cardPath + "?laonpay=1", { waitUntil: "domcontentloaded" });
     await cardPage.waitForURL(base + cardPath + "?cardRefresh=UNKNOWN", { waitUntil: "networkidle" });
@@ -213,6 +244,9 @@ try {
     assert.equal(await cardPage.getByRole("button", { name: /이어 열기|다시 결제/ }).count(), 0);
     assert.equal(checksSent, 5);
     assert.equal((await db.shopOrder.findUniqueOrThrow({ where: { id: card.id } })).approvalNo, card.approvalNo);
+    assert.deepEqual(cardResponses, [200, 200, 200, 200, 200]);
+    assert.equal(failedResources.cardOrder, 0);
+    assert.equal(networkFailures.cardOrder, 0);
     await cardPage.close();
   });
   for (const [key, delivered] of [["browserReview", true], ["browserShipping", false]]) {
@@ -355,7 +389,10 @@ try {
   assert.equal(selfHostedFontsLoaded, true);
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(overlaps, [], `review anchor hidden: ${JSON.stringify(overlaps)}`);
-  const report = { status: "PASS", count: checks.length, checks, pageErrors, consoleErrors, externalWrites, deniedProviders, externalRequests, selfHostedFontsLoaded, anchorOverlaps: overlaps };
+  const report = {
+    status: "PASS", count: checks.length, checks, pageErrors, consoleErrors, failedResources, networkFailures,
+    externalWrites, deniedProviders, externalRequests, selfHostedFontsLoaded, anchorOverlaps: overlaps,
+  };
   writeFileSync(`${output}/${process.env.QA_SKIP_PUBLIC ? "browser-auth-results" : "browser-results"}.json`, JSON.stringify(report, null, 2));
   harness.progress("finish");
   console.log(JSON.stringify({ status: "PASS", count: checks.length, consoleErrors: consoleErrors.length, selfHostedFontsLoaded }));
