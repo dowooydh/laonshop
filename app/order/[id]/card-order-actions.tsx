@@ -120,7 +120,8 @@ export function CardOrderActions({
       if (checking.current !== request) return;
       const { path } = result;
       if (open && cardCheckoutUrl.test(path) && linkExpiresAt !== null && Date.now() < linkExpiresAt) {
-        window.location.replace(path);
+        // 외부 결제창에서 다시 뒤로 가도 이 주문의 조회 화면으로 돌아오게 한다.
+        window.location.assign(path);
         return;
       }
       const prefix = `/order/${encodeURIComponent(orderId)}?cardRefresh=`;

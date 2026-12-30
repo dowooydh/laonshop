@@ -275,6 +275,46 @@ try {
     });
     assert.equal(checksSent, 10);
     assert.deepEqual(submitsWithAttempt, [lookupUrl]);
+
+    // A second explicit attempt navigates to a static browser fixture. This
+    // exact synthetic URL is fulfilled locally without fetch or DNS. Other
+    // external URLs remain denied by the context and the networkless VM.
+    const secondId = "ab123456-0000-4000-8000-000000000002";
+    const syntheticWindow = "https://pay.laonpay.com/pay/ab123456-0000-4000-8000-000000000003";
+    const returnUrl = base + cardPath + "?laonpay=1";
+    let opens = 0;
+    await cardPage.route(syntheticWindow, route => {
+      assert.equal(route.request().method(), "GET");
+      opens++;
+      return route.fulfill({ contentType: "text/html", body: "<main>Isolated checkout</main>" });
+    });
+    lookup = { status: "PENDING", attemptId: secondId, nextCheckAt: null };
+    await cardPage.route(returnUrl, simulatedLookup);
+    await cardPage.goto(returnUrl, { waitUntil: "domcontentloaded" });
+    await retry.waitFor({ state: "visible" });
+    assert.equal(opens, 0);
+    await cardPage.unroute(returnUrl);
+    await cardPage.route(returnUrl, async route => {
+      if (route.request().method() !== "POST") return route.fallback();
+      assert.ok(route.request().postData().includes(secondId));
+      const response = await route.fetch({ maxRedirects: 0 });
+      const body = await response.text();
+      const pendingPath = cardPath + "?cardRefresh=UNKNOWN";
+      assert.ok(body.includes(pendingPath));
+      await route.fulfill({ response, body: body.replace(pendingPath, syntheticWindow) });
+    });
+    await retry.click();
+    await cardPage.waitForURL(syntheticWindow);
+    assert.equal(opens, 1);
+    assert.equal(checksSent, 12);
+    await cardPage.unroute(returnUrl);
+    await cardPage.goBack({ waitUntil: "commit" });
+    await cardPage.waitForURL(lookupUrl, { waitUntil: "networkidle" });
+    await check.waitFor({ state: "visible" });
+    assert.equal(await retry.count(), 0);
+    assert.equal(opens, 1);
+    assert.equal(checksSent, 13);
+    assert.deepEqual(submitsWithAttempt, [lookupUrl]);
     const retained = await db.shopOrder.findUniqueOrThrow({ where: { id: card.id } });
     assert.equal(retained.status, "PENDING");
     assert.equal(retained.approvalNo, card.approvalNo);
@@ -284,9 +324,9 @@ try {
     await go(cardPage, cardPath + "?cardRefresh=PENDING");
     assert.match(await notice.innerText(), /결제 링크가 만료됐습니다/);
     assert.equal(await cardPage.getByRole("button", { name: /이어 열기|다시 결제/ }).count(), 0);
-    assert.equal(checksSent, 10);
+    assert.equal(checksSent, 13);
     assert.equal((await db.shopOrder.findUniqueOrThrow({ where: { id: card.id } })).approvalNo, card.approvalNo);
-    assert.deepEqual(cardResponses, Array(10).fill(200));
+    assert.deepEqual(cardResponses, Array(13).fill(200));
     assert.equal(failedResources.cardOrder, 0);
     assert.equal(networkFailures.cardOrder, 0);
     await cardPage.close();

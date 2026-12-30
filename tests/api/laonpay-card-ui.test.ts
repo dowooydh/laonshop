@@ -78,6 +78,7 @@ test("일반 카드 복귀 시 기본 POST는 상태 조회이며, 미확정 주
   assert.match(actions, /await inspectCardOrderAction\(orderId\)/);
   assert.match(actions, /type="button" onClick=\{onResume\}/);
   assert.match(actions, /await resumeCardOrderAction\(orderId, open.attemptId\)/);
+  assert.match(actions, /if \(open && cardCheckoutUrl\.test\(path\)[^{]+\{[^}]*window\.location\.assign\(path\)/);
   assert.doesNotMatch(actions, /(?:localStorage|sessionStorage|searchParams|document\.cookie)/);
   assert.match(actions, /window\.location\.replace\(path\)/);
   assert.match(actions, /trigger\?\.hasAttribute\("data-continue-card"\)/);
