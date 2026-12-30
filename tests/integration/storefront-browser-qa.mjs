@@ -41,17 +41,44 @@ async function context(role) {
 // Record only resource classes. A failed catalog image must not hide a failed order action.
 const failedResources = { remoteImageProxy: 0, localImageProxy: 0, cardOrder: 0, other: 0 };
 const networkFailures = { external: 0, cardOrder: 0, other: 0 };
-function collect(page) {
+// Chromium may emit multiple console events for a single failed request.
+// Attribute the events by browser location as well as the request listener.
+// Only category counts are retained, never query strings, URLs or order IDs.
+const browserSources = { console: {}, failed: {}, http: {}, cardConsole: {}, cardFailed: {}, cardHttp: {} };
+function sourceKind(raw) {
+  if (!URL.canParse(raw)) return "unknown";
+  const url = new URL(raw);
+  if (url.hostname === "cdn.jsdelivr.net" && url.pathname.endsWith("/pretendardvariable-dynamic-subset.min.css")) return "fontCSS";
+  if (url.hostname === "pay.laonpay.com" && url.pathname === "/favicon.ico") return "fixtureIcon";
+  if (url.origin !== base) return requestDisposition(raw).provider ? "provider" : "external";
+  if (url.pathname === "/_next/image" && url.searchParams.get("url")?.startsWith("https://")) return "remoteImage";
+  if (/^\/(?:checkout|order|api\/pg|api\/partner)(?:\/|$)/.test(url.pathname)) return "payment";
+  if (url.pathname.startsWith("/_next/static/")) return "static";
+  return "otherLocal";
+}
+function collect(page, card = false) {
+  const count = (kind, raw) => {
+    const source = sourceKind(raw);
+    const add = bucket => { bucket[source] = (bucket[source] ?? 0) + 1; };
+    add(browserSources[kind]);
+    if (card) add(browserSources["card" + kind[0].toUpperCase() + kind.slice(1)]);
+  };
   page.on("pageerror", e => pageErrors.push(e.message));
-  page.on("console", m => { if (m.type() === "error") consoleErrors.push(m.text()); });
+  page.on("console", m => {
+    if (m.type() !== "error") return;
+    consoleErrors.push(m.text());
+    count("console", m.location().url);
+  });
   page.on("requestfailed", request => {
     if (request.failure()?.errorText !== "net::ERR_FAILED") return;
+    count("failed", request.url());
     if (!requestDisposition(request.url(), request.method()).local) networkFailures.external++;
     else if (new URL(request.url()).pathname.startsWith("/order/lh")) networkFailures.cardOrder++;
     else networkFailures.other++;
   });
   page.on("response", response => {
     if (response.status() < 500) return;
+    count("http", response.url());
     const url = new URL(response.url());
     if (url.pathname === "/_next/image") {
       const source = url.searchParams.get("url") ?? "";
@@ -159,7 +186,7 @@ try {
     assert.equal(forbiddenBody.includes(card.moid), false);
     let checksSent = 0;
     const cardResponses = [];
-    const cardPage = await buyer.newPage(); collect(cardPage);
+    const cardPage = await buyer.newPage(); collect(cardPage, true);
     await cardPage.setViewportSize({ width: 320, height: 800 });
     cardPage.on("request", req => {
       if (req.method() === "POST" && new URL(req.url()).pathname === cardPath) checksSent++;
@@ -468,19 +495,23 @@ try {
   await buyer.close(); await other.close(); await admin.close();
   assert.deepEqual(externalWrites, []);
   assert.deepEqual(deniedProviders, []);
+  for (const events of Object.values(browserSources)) {
+    assert.equal(events.payment ?? 0, 0);
+    assert.equal(events.provider ?? 0, 0);
+  }
   assert.equal(selfHostedFontsLoaded, true);
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(overlaps, [], `review anchor hidden: ${JSON.stringify(overlaps)}`);
   const report = {
     status: "PASS", count: checks.length, checks, pageErrors, consoleErrors, failedResources, networkFailures,
-    externalWrites, deniedProviders, externalRequests, selfHostedFontsLoaded, anchorOverlaps: overlaps,
+    browserSources, externalWrites, deniedProviders, externalRequests, selfHostedFontsLoaded, anchorOverlaps: overlaps,
   };
   writeFileSync(`${output}/${process.env.QA_SKIP_PUBLIC ? "browser-auth-results" : "browser-results"}.json`, JSON.stringify(report, null, 2));
   harness.progress("finish");
   console.log(JSON.stringify({ status: "PASS", count: checks.length, consoleErrors: consoleErrors.length, selfHostedFontsLoaded }));
 } catch (error) {
   harness.progress("failed");
-  writeFileSync(`${output}/browser-partial.json`, JSON.stringify({ status: "FAIL", checks, error: String(error), pageErrors, consoleErrors, externalWrites, anchorOverlaps: overlaps }, null, 2));
+  writeFileSync(`${output}/browser-partial.json`, JSON.stringify({ status: "FAIL", checks, error: String(error), pageErrors, consoleErrors, browserSources, externalWrites, anchorOverlaps: overlaps }, null, 2));
   throw error;
 } finally {
   const closed = await Promise.allSettled([...contexts].map(ctx => ctx.close()));
