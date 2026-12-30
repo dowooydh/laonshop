@@ -5,6 +5,7 @@ import { runInNewContext } from "node:vm";
 import test from "node:test";
 import ts from "typescript";
 import * as guard from "../../lib/order-guard";
+import * as cardId from "../../lib/laonpay/card-id";
 import * as billing from "../../lib/billing";
 import * as policy from "../../lib/laonpay/billing-policy";
 import * as commercePolicy from "../../lib/commerce/policy";
@@ -28,6 +29,7 @@ const input: CheckoutInput = {
 };
 const now = new Date();
 const sellerUrl = "https://pay.laonpay.com/pay/synthetic-only";
+const attempt = "ab000000-0000-4000-a000-000000000001";
 const noOrder = { ok: false, outcome: "REJECTED", httpStatus: 404, errorCode: "CARD_ORDER_NOT_FOUND" };
 const evidence = { paymentId: "reference_000001", approvalNo: "12345678", cardName: "격리카드", paidAt: now.toISOString() };
 
@@ -48,6 +50,9 @@ function harness() {
     onAuth: undefined as ((target?: string) => void) | undefined,
     onGet: undefined as (() => void) | undefined, onPost: undefined as (() => void) | undefined,
     onOrderLock: undefined as (() => void) | undefined,
+    offered: attempt as string | null, inspections: 0, resumes: [] as string[],
+    inspectError: false, resumeError: false,
+    onInspect: undefined as (() => void) | undefined, onResume: undefined as (() => void) | undefined,
   };
   const result = () => ({ ok: true, data: {
     orderId: order.id, amount: 1000, paymentId: null, approvalNo: null, paidAt: null,
@@ -67,6 +72,22 @@ function harness() {
       calls.push(request);
       state.onPost?.();
       return state.postError ?? result();
+    },
+    getCardResume: async (request: CardOrderRequest) => {
+      state.inspections++;
+      if (state.inTransaction) state.queriedInTransaction = true;
+      state.onInspect?.();
+      return state.inspectError ? noOrder : { ok: true, data: {
+        orderId: request.orderId, amount: request.amount, expiresAt: request.expiresAt,
+        status: state.offered ? "RESUMABLE" : "BLOCKED", attemptId: state.offered, nextCheckAt: null,
+      } };
+    },
+    resumeCardOrder: async (_request: CardOrderRequest, attemptId: string) => {
+      state.resumes.push(attemptId);
+      if (state.inTransaction) state.queriedInTransaction = true;
+      state.onResume?.();
+      if (state.resumeError) return { ok: false, outcome: "UNKNOWN" };
+      return { ok: true, data: { ...result().data, status: "READY", checkoutUrl: sellerUrl } };
     },
   };
   let shipment: { id: string; carrier: string; trackingNumber: string; status: string } | null = null;
@@ -146,7 +167,7 @@ function harness() {
     "@/lib/kspay/result-token": {}, "@/lib/format": {}, "@/lib/billing": billing,
     "@/lib/manual-payment-demo": { resolveManualPaymentMode: () => "disabled" },
     "@/lib/laonpay/billing-client": {}, "@/lib/laonpay/billing-policy": policy, "./billing-policy": policy,
-    "@/lib/laonpay/card-client": client, "./card-client": client,
+    "@/lib/laonpay/card-client": client, "./card-client": client, "./card-id": cardId,
     "@/lib/order-guard": {
       ...guard, acquireTransactionLock: async () => undefined,
       lockAndValidateInventory: async () => ({ ok: true, total: 1000, items: order.items }),
@@ -178,8 +199,92 @@ test("결제 재개·조회 도중 세션이 끝나면 원주문 조회 주소�
   h.state.onAuth = (target) => { targets.push(target ?? ""); throw new Error("RELOGIN"); };
   await assert.rejects(h.actions.refreshCardOrderFormAction(h.order.id), /RELOGIN/);
   await assert.rejects(h.actions.continueCardOrderFormAction(h.order.id), /RELOGIN/);
-  assert.deepEqual(targets, Array(2).fill(`/order/${h.order.id}?laonpay=1`));
+  await assert.rejects(h.actions.inspectCardOrderAction(h.order.id), /RELOGIN/);
+  await assert.rejects(h.actions.resumeCardOrderAction(h.order.id, attempt), /RELOGIN/);
+  assert.deepEqual(targets, Array(4).fill(`/order/${h.order.id}?laonpay=1`));
   assert.equal(h.state.gets + h.state.posts + h.state.writes + h.state.kspays, 0);
+});
+
+test("원주문 조회는 결제창을 교체하지 않고 명시 클릭만 조회했던 시도로 재개한다", async () => {
+  const h = harness();
+  h.state.remote = { status: "PENDING" };
+  const { id } = h.order;
+  await h.sync();
+  assert.equal(h.state.inspections, 0);
+  const info = await h.actions.inspectCardOrderAction(id);
+  assert.equal(info.path, `/order/${id}?cardRefresh=PENDING`);
+  assert.equal(info.attemptId, attempt);
+  assert.equal(h.state.resumes.length, 0);
+  assert.equal(await h.actions.resumeCardOrderAction(id, info.attemptId), sellerUrl);
+  assert.deepEqual(h.state.resumes, [attempt]);
+  assert.equal(h.state.inspections, 2);
+  assert.equal(h.state.queriedInTransaction, false);
+  assert.equal(h.state.writes + h.state.posts + h.state.kspays, 0);
+  assert.equal(h.order.approvalNo, guard.LAONPAY_CARD_PROCESSING_MARKER);
+});
+
+test("구버전·차단·다른 탭의 시도·404·변조·타인은 재개나 기존 링크로 우회하지 않는다", async () => {
+  for (const reason of ["legacy", "blocked", "changed", "invalid", "other", "missing", "ready", "disabled", "amount", "paid"]) {
+    const h = harness();
+    h.state.remote = { status: "PENDING" };
+    if (reason === "legacy") h.state.inspectError = true;
+    if (reason === "blocked") h.state.offered = null;
+    if (reason === "changed") h.state.offered = attempt.replace(/1$/, "2");
+    if (reason === "missing") h.state.getError = noOrder;
+    if (reason === "ready") h.state.remote = { status: "READY", checkoutUrl: sellerUrl };
+    if (reason === "disabled") h.state.enabled = false;
+    if (reason === "amount") h.state.remote.amount = 999;
+    if (reason === "paid") h.state.onInspect = () => {
+      Object.assign(h.order, { status: "PAID", paidAt: now, pgTrno: evidence.paymentId });
+      h.state.offered = null;
+    };
+    const path = await h.cards.resumeCardCheckout(h.order.id, reason === "other" ? "other" : h.order.userId,
+      reason === "invalid" ? attempt.toUpperCase() : attempt);
+    assert.match(path, /^\/order\/.+\?cardRefresh=(PENDING|UNKNOWN)$/);
+    if (reason === "paid") assert.match(path, /UNKNOWN$/);
+    assert.equal(h.state.inspections, ["legacy", "blocked", "changed", "paid"].includes(reason) ? 1 : 0);
+    assert.equal(h.state.resumes.length + h.state.posts + h.state.writes + h.state.kspays, 0);
+  }
+});
+
+test("재개 POST의 결과가 불명확하면 v1만 다시 대조하고 승인·취소를 우선한다", async () => {
+  for (const status of ["PAID", "CANCELED", "PENDING", "READY", "UNKNOWN"] as const) {
+    const h = harness();
+    h.state.remote = { status: "PENDING" };
+    h.state.resumeError = true;
+    h.state.onResume = () => {
+      if (status === "UNKNOWN") h.state.getError = noOrder;
+      else if (status === "READY") h.state.remote = { status, checkoutUrl: sellerUrl };
+      else if (status !== "PENDING") h.state.remote = { status, ...evidence };
+    };
+    const path = await h.actions.resumeCardOrderAction(h.order.id, attempt);
+    assert.ok(path.startsWith(`/order/${h.order.id}?cardRefresh=`));
+    assert.doesNotMatch(path, /READY|NOT_CREATED/);
+    assert.equal(h.state.gets, 2);
+    assert.deepEqual(h.state.resumes, [attempt]);
+    assert.equal(h.state.posts + h.state.kspays, 0);
+    const settled = status === "PAID" || status === "CANCELED";
+    assert.equal(h.order.status, settled ? status : "PENDING");
+    assert.equal(h.order.approvalNo, settled ? evidence.approvalNo : guard.LAONPAY_CARD_PROCESSING_MARKER);
+  }
+});
+
+test("재개 조회와 클릭·응답 사이에 기한이 지나면 링크를 열거나 시간을 연장하지 않는다", async (t) => {
+  const expires = now.getTime() + 30 * 60_000;
+  const clock = t.mock.method(Date, "now", () => expires);
+  for (const point of ["before", "inspect", "resume"]) {
+    const h = harness();
+    h.state.remote = { status: "PENDING" };
+    clock.mock.mockImplementation(() => point === "before" ? expires : expires - 1);
+    const expire = () => clock.mock.mockImplementation(() => expires);
+    if (point === "inspect") h.state.onInspect = expire;
+    if (point === "resume") h.state.onResume = expire;
+    assert.match(await h.actions.resumeCardOrderAction(h.order.id, attempt), /cardRefresh=UNKNOWN$/);
+    assert.equal(h.state.resumes.length, point === "resume" ? 1 : 0);
+    assert.equal(h.state.inspections, point === "before" ? 0 : 1);
+    assert.equal(h.state.writes + h.state.posts, 0);
+    assert.equal(h.order.createdAt, now);
+  }
 });
 
 test("복귀 조회는 준비된 결제도 기존 주문으로만 보내며 결제창을 열거나 새로 만들지 않는다", async () => {

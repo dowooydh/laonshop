@@ -212,6 +212,9 @@ try {
 
     // Only simulate the browser's prior READY lookup. The click goes to the
     // real preview action, which must reject continuation and release the UI.
+    const attemptId = "ab123456-0000-4000-8000-000000000001";
+    const nextCheckAt = new Date(Date.now() + 120000).toISOString();
+    let lookup = { status: "READY", attemptId: null, nextCheckAt: null };
     const simulatedLookup = async route => {
       const request = route.request();
       if (request.method() !== "POST") return route.fallback();
@@ -219,7 +222,10 @@ try {
       const body = await response.text();
       const pendingPath = cardPath + "?cardRefresh=UNKNOWN";
       assert.ok(body.includes(pendingPath));
-      await route.fulfill({ response, body: body.replace(pendingPath, cardPath + "?cardRefresh=READY") });
+      assert.ok(body.includes('"attemptId":null') && body.includes('"nextCheckAt":null'));
+      await route.fulfill({ response, body: body.replace(pendingPath, cardPath + "?cardRefresh=" + lookup.status)
+        .replace('"attemptId":null', '"attemptId":' + JSON.stringify(lookup.attemptId))
+        .replace('"nextCheckAt":null', '"nextCheckAt":' + JSON.stringify(lookup.nextCheckAt)) });
     };
     const lookupUrl = base + cardPath + "?cardRefresh=UNKNOWN";
     await cardPage.route(lookupUrl, simulatedLookup);
@@ -233,6 +239,42 @@ try {
       button.click();
     });
     assert.equal(checksSent, 5);
+    // A pending decision is not a checkout link. Only an explicit click carries
+    // the displayed attempt. Restoring a cached tab must drop that attempt.
+    const retry = notice.getByRole("button", { name: "이전 창 종료 후 다시 결제" });
+    const check = notice.getByRole("button", { name: "결제 상태 조회" });
+    const submitsWithAttempt = [];
+    cardPage.on("request", req => {
+      if (req.method() === "POST" && req.postData()?.includes(attemptId)) submitsWithAttempt.push(req.url());
+    });
+    lookup = { status: "PENDING", attemptId: null, nextCheckAt };
+    await cardPage.route(lookupUrl, simulatedLookup);
+    await check.click();
+    await notice.locator("time").waitFor({ state: "visible" });
+    assert.equal(await notice.locator("time").getAttribute("datetime"), nextCheckAt);
+    assert.equal(await retry.count(), 0);
+    lookup = { status: "PENDING", attemptId, nextCheckAt: null };
+    await check.click();
+    await retry.waitFor({ state: "visible" });
+    assert.equal(await retry.getAttribute("type"), "button");
+    assert.ok(await cardPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    assert.equal(cardPage.url(), lookupUrl);
+    assert.equal(checksSent, 7);
+    await cardPage.unroute(lookupUrl);
+    await expectUnknownAfter(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+    assert.equal(checksSent, 8);
+    assert.deepEqual(submitsWithAttempt, []);
+    await cardPage.route(lookupUrl, simulatedLookup);
+    await check.click();
+    await retry.waitFor({ state: "visible" });
+    await cardPage.unroute(lookupUrl);
+    await expectUnknownAfter(form => {
+      const button = form.querySelector('button[type="button"]');
+      button.click();
+      button.click();
+    });
+    assert.equal(checksSent, 10);
+    assert.deepEqual(submitsWithAttempt, [lookupUrl]);
     const retained = await db.shopOrder.findUniqueOrThrow({ where: { id: card.id } });
     assert.equal(retained.status, "PENDING");
     assert.equal(retained.approvalNo, card.approvalNo);
@@ -242,9 +284,9 @@ try {
     await go(cardPage, cardPath + "?cardRefresh=PENDING");
     assert.match(await notice.innerText(), /결제 링크가 만료됐습니다/);
     assert.equal(await cardPage.getByRole("button", { name: /이어 열기|다시 결제/ }).count(), 0);
-    assert.equal(checksSent, 5);
+    assert.equal(checksSent, 10);
     assert.equal((await db.shopOrder.findUniqueOrThrow({ where: { id: card.id } })).approvalNo, card.approvalNo);
-    assert.deepEqual(cardResponses, [200, 200, 200, 200, 200]);
+    assert.deepEqual(cardResponses, Array(10).fill(200));
     assert.equal(failedResources.cardOrder, 0);
     assert.equal(networkFailures.cardOrder, 0);
     await cardPage.close();

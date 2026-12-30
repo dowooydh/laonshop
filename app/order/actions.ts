@@ -12,7 +12,14 @@ import {
   isLaonpayBillingOrderCardName,
 } from "@/lib/billing";
 import { createKspayResultToken } from "@/lib/kspay/result-token";
-import { cardCheckoutDestination, cardStatusPath, pendingCardForCart, syncCardOrder } from "@/lib/laonpay/card-order";
+import {
+  cardCheckoutDestination,
+  cardStatusPath,
+  inspectCardOrder,
+  pendingCardForCart,
+  resumeCardCheckout,
+  syncCardOrder,
+} from "@/lib/laonpay/card-order";
 import { createLaonpayBillingClient } from "@/lib/laonpay/billing-client";
 import type {
   BillingCancelRequestStatus,
@@ -1294,6 +1301,24 @@ export async function refreshCardOrderAction(orderId: string): Promise<string> {
 
 export async function refreshCardOrderFormAction(orderId: string): Promise<never> {
   redirect(await refreshCardOrderAction(orderId));
+}
+
+// 시도 ID는 이 화면의 응답으로만 전달한다. URL·로그인 복귀 주소에는 남기지 않는다.
+export async function inspectCardOrderAction(orderId: string) {
+  if (!isLaonpayCardOrder(orderId)) redirect("/mypage");
+  const user = await requireShopUser(`/order/${orderId}?laonpay=1`);
+  const result = await inspectCardOrder(orderId, user.id);
+  return {
+    path: cardStatusPath(orderId, result),
+    attemptId: result.attemptId ?? null,
+    nextCheckAt: result.nextCheckAt ?? null,
+  };
+}
+
+export async function resumeCardOrderAction(orderId: string, attemptId: string): Promise<string> {
+  if (!isLaonpayCardOrder(orderId)) redirect("/mypage");
+  const user = await requireShopUser(`/order/${orderId}?laonpay=1`);
+  return resumeCardCheckout(orderId, user.id, attemptId);
 }
 
 export async function continueCardOrderAction(orderId: string): Promise<string> {

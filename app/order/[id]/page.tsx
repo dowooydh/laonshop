@@ -125,10 +125,11 @@ export default async function OrderResultPage({
   const cardCancelRequested = cardOrder && order.status === "CANCEL_REQUESTED";
   const cardRefreshable = cardPending || cardCancelRequested || (cardOrder && paid);
   // 과거 복귀 URL도 다시 조회하는 계기로만 쓴다. 쿼리로 결제창을 활성화하지 않는다.
-  const checkLink = cardPending && (cardRefresh === "READY" || cardRefresh === "NOT_CREATED");
   const cardLinkExpiresAt = cardPending
     ? order.createdAt.getTime() + PENDING_RESERVATION_MINUTES * 60_000
     : null;
+  const checkLink = cardLinkExpiresAt !== null && cardLinkExpiresAt > Date.now() &&
+    (!cardRefresh || cardRefresh === "PENDING" || cardRefresh === "READY" || cardRefresh === "NOT_CREATED");
   const processing = order.status === "PENDING" && (cardOrder || isPaymentProcessingMarker(order.approvalNo));
   const billingProcessing =
     !cardOrder && order.status === "PENDING" &&

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { isLaonpayCardOrder } from "@/lib/order-guard";
-import { cardCheckoutUrl } from "./card-id";
+import { cardCheckoutUrl, isCardAttemptId } from "./card-id";
 import { cardPartnerConfig, signedPartnerTransport, type PartnerCallResult } from "./billing-client";
 
 export type CardOrderRequest = {
@@ -10,9 +10,12 @@ export type CardOrderRequest = {
   expiresAt: string;
 };
 const path = "/api/partner/v1/card-orders";
-const response = z.object({
+const orderFields = {
   orderId: z.string().refine(isLaonpayCardOrder),
   amount: z.number().int().min(1000).max(2147483647),
+};
+const response = z.object({
+  ...orderFields,
   status: z.enum(["READY", "PENDING", "PAID", "FAILED", "CANCELED"]),
   checkoutUrl: z.string().regex(cardCheckoutUrl).nullable(),
   paymentId: z.string().regex(/^[A-Za-z0-9_-]{8,128}$/).nullable(),
@@ -28,12 +31,29 @@ const response = z.object({
 });
 export type CardOrderResult = z.infer<typeof response>;
 
+// 재개 가능 여부는 전용 조회에서만 받는다. 기존 주문 조회는 기존 8개 필드만 허용한다.
+const utcMillis = z.string().datetime({ precision: 3 });
+const resumeFields = { ...orderFields, expiresAt: utcMillis, nextCheckAt: utcMillis.nullable() };
+const resumeResponse = z.discriminatedUnion("status", [
+  z.object({
+    ...resumeFields, status: z.literal("RESUMABLE"), attemptId: z.string().refine(isCardAttemptId),
+  }).strict(),
+  z.object({
+    ...resumeFields, status: z.literal("BLOCKED"), attemptId: z.null(),
+  }).strict(),
+]);
+export type CardResumeResult = z.infer<typeof resumeResponse>;
+
 export function isLaonpayCardEnabled() {
   return process.env.LAONPAY_CARD_ENABLED === "1";
 }
 
+function enabledCardConfig() {
+  return isLaonpayCardEnabled() ? cardPartnerConfig() : null;
+}
+
 export function isLaonpayCardConfigured() {
-  return isLaonpayCardEnabled() && cardPartnerConfig() !== null;
+  return enabledCardConfig() !== null;
 }
 
 async function callCardOrder(
@@ -60,4 +80,37 @@ export function createCardOrder(input: CardOrderRequest) {
 
 export function getCardOrder(orderId: string) {
   return callCardOrder(orderId);
+}
+
+export async function getCardResume(input: CardOrderRequest): Promise<PartnerCallResult<CardResumeResult>> {
+  const { orderId, amount, expiresAt } = input;
+  if (!isLaonpayCardOrder(orderId)) return { ok: false, outcome: "REJECTED" };
+  const send = signedPartnerTransport(enabledCardConfig());
+  const result = await send<CardResumeResult>(
+    { method: "GET", pathWithQuery: `${path}/${orderId}/resume` },
+    resumeResponse,
+  );
+  if (result.ok && (result.data.orderId !== orderId || result.data.amount !== amount || result.data.expiresAt !== expiresAt)) {
+    return { ok: false, outcome: "UNKNOWN" };
+  }
+  return result;
+}
+
+export async function resumeCardOrder(
+  input: CardOrderRequest, attemptId: string,
+): Promise<PartnerCallResult<CardOrderResult>> {
+  const { orderId, amount, goodsName, expiresAt } = input;
+  if (!isLaonpayCardOrder(orderId) || !isCardAttemptId(attemptId)) return { ok: false, outcome: "REJECTED" };
+  const send = signedPartnerTransport(enabledCardConfig());
+  // 같은 창에서 보낸 중복 요청은 라온페이가 발급한 동일한 시도 ID로 처리한다.
+  const result = await send<CardOrderResult>({
+    method: "POST",
+    pathWithQuery: `${path}/${orderId}/resume`,
+    idempotencyKey: attemptId,
+    body: { orderId, amount, goodsName, expiresAt, attemptId },
+  }, response);
+  if (result.ok && (result.data.orderId !== orderId || result.data.amount !== amount)) {
+    return { ok: false, outcome: "UNKNOWN" };
+  }
+  return result;
 }

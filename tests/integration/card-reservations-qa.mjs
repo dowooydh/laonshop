@@ -14,7 +14,9 @@ export async function checkCardReservations(db, userId) {
   }
 
   const guard = await import("../../lib/order-guard.ts");
-  const { cardCheckoutDestination, pendingCardForCart, syncCardOrder } = await import("../../lib/laonpay/card-order.ts");
+  const {
+    cardCheckoutDestination, inspectCardOrder, pendingCardForCart, resumeCardCheckout, syncCardOrder,
+  } = await import("../../lib/laonpay/card-order.ts");
   const { NextRequest } = await import("next/server.js");
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const bearer = randomBytes(32).toString("hex");
@@ -36,6 +38,7 @@ export async function checkCardReservations(db, userId) {
   });
   const error = (status, code) => Response.json({ error: { code, message: "격리 응답" } }, { status });
   let recentReply = () => ({ status: "PENDING" });
+  let resumePartner;
 
   try {
     const fixtures = [
@@ -75,6 +78,10 @@ export async function checkCardReservations(db, userId) {
         assert.equal(headers.get("x-laonpay-key-id"), "qa");
         assert.equal(init.redirect, "error");
         const base = "https://pay.laonpay.com/api/partner/v1/card-orders";
+        if (url.href === `${base}/${ids.get("recent")}/resume`) {
+          calls.push(`resume:${init.method}`);
+          return await resumePartner(init.method, headers, init.body);
+        }
         if (init.method === "POST") {
           const orderId = ids.get("unavailable");
           const createdAt = before.find(row => row.id === orderId).createdAt;
@@ -172,12 +179,87 @@ export async function checkCardReservations(db, userId) {
     assert.equal(await available(2), true);
     assert.equal(await available(3), false);
 
+    const orderId = recent.id;
+    const amount = recent.totalAmount;
+    const expiresAt = new Date(recent.createdAt.getTime() + 30 * 60_000).toISOString();
+    const nextCheckAt = new Date(Date.now() + 120_000).toISOString();
+    const inspect = () => inspectCardOrder(orderId, userId);
+    const reopen = requestedAttempt => resumeCardCheckout(orderId, userId, requestedAttempt);
+    const onOrder = destination => destination.startsWith(`/order/${orderId}?`) &&
+      /\?cardRefresh=[A-Z_]+(?:&receipt=1)?$/.test(destination);
+    const checkoutUrl = "https://pay.laonpay.com/pay/" + randomUUID();
+    let attemptId = null;
+    let beforeReady;
+    const posts = [];
+    resumePartner = async (method, headers, body) => {
+      if (method === "GET") {
+        assert.equal(headers.has("idempotency-key"), false);
+        assert.equal(body, undefined);
+        return Response.json({
+          orderId, amount, expiresAt, status: attemptId ? "RESUMABLE" : "BLOCKED", attemptId,
+          nextCheckAt: attemptId ? null : nextCheckAt,
+        });
+      }
+      assert.equal(method, "POST");
+      assert.ok(attemptId);
+      assert.equal(headers.get("idempotency-key"), attemptId);
+      assert.deepEqual(JSON.parse(body), { orderId, amount, goodsName: product.name, expiresAt, attemptId });
+      posts.push(body);
+      if (beforeReady) await beforeReady();
+      return Response.json({
+        orderId, amount, status: "READY", checkoutUrl,
+        paymentId: null, approvalNo: null, cardName: null, paidAt: null,
+      });
+    };
+
+    calls.length = 0;
+    const blocked = await inspect();
+    assert.equal(blocked.status, "PENDING");
+    assert.equal(blocked.attemptId, undefined);
+    assert.equal(blocked.nextCheckAt, nextCheckAt);
+    assert.deepEqual(calls, ["recent", "resume:GET"]);
+    assert.ok(onOrder(await reopen(randomUUID())));
+    assert.deepEqual(calls, ["recent", "resume:GET", "recent", "resume:GET"]);
+    assert.deepEqual(await snapshot(), after);
+    calls.length = 0;
+    attemptId = randomUUID();
+    const offered = await inspect();
+    assert.equal(offered.status, "PENDING");
+    assert.equal(offered.attemptId, attemptId);
+    assert.deepEqual(calls, ["recent", "resume:GET"]);
+    assert.equal(posts.length, 0);
+
+    // Duplicate requests use the same attempt and must never make a second order.
+    calls.length = 0;
+    const destinations = await Promise.all([reopen(offered.attemptId), reopen(offered.attemptId)]);
+    assert.ok(destinations.includes(checkoutUrl));
+    assert.ok(destinations.every(value => value === checkoutUrl || onOrder(value)));
+    assert.ok(posts.length >= 1 && posts.length <= 2);
+    assert.equal(new Set(posts).size, 1);
+    assert.equal(calls.filter(call => call === "recent").length, 2);
+    assert.equal(calls.filter(call => call === "resume:GET").length, 2);
+    assert.equal(calls.length, 4 + posts.length);
+    assert.deepEqual(badCalls, []);
+    assert.deepEqual(await snapshot(), after);
+    assert.equal(await blockedBy("3XL"), recent.id);
+    assert.equal(await available(2), true);
+    assert.equal(await available(3), false);
+
+    // Another tab is still displaying the prior attempt. It cannot rotate the new one.
+    attemptId = randomUUID();
+    calls.length = 0;
+    assert.ok(onOrder(await reopen(offered.attemptId)));
+    assert.deepEqual(calls, ["recent", "resume:GET"]);
+    assert.deepEqual(badCalls, []);
+    assert.deepEqual(await snapshot(), after);
+
     const approval = {
       paymentId: "qa_return_ref", approvalNo: "12345679", paidAt: old(2).toISOString(), cardName: "격리 카드",
     };
-    for (const status of ["PAID", "CANCELED"]) {
+    const settleBeforeOldLookup = async status => {
       // While an old GET is in flight, finish a newer signed lookup and commit
       // its result before delivering the stale reply. No timing sleeps required.
+      const start = calls.length;
       let committed;
       recentReply = async () => {
         recentReply = () => ({ status, ...approval });
@@ -186,6 +268,7 @@ export async function checkCardReservations(db, userId) {
         return { status: "PENDING" };
       };
       const late = await refresh();
+      assert.deepEqual(calls.slice(start), ["recent", "recent"]);
       assert.deepEqual(badCalls, []);
       assert.ok(late.status === "UNKNOWN" || late.status === status);
       const current = get(committed, "recent");
@@ -198,8 +281,22 @@ export async function checkCardReservations(db, userId) {
       const remaining = status === "PAID" ? 2 : 3;
       assert.equal(await available(remaining), true);
       assert.equal(await available(remaining + 1), false);
-    }
-    assert.deepEqual(calls, Array(7).fill("recent"));
+      return committed;
+    };
+
+    // A delayed READY is unusable when a different window has already confirmed payment.
+    let paidSnapshot;
+    beforeReady = async () => { paidSnapshot = await settleBeforeOldLookup("PAID"); };
+    calls.length = 0;
+    assert.ok(onOrder(await reopen(attemptId)));
+    assert.deepEqual(calls.slice(0, 3), ["recent", "resume:GET", "resume:POST"]);
+    assert.deepEqual(badCalls, []);
+    assert.deepEqual(await snapshot(), paidSnapshot);
+    await settleBeforeOldLookup("CANCELED");
+    calls.length = 0;
+    assert.ok(onOrder(await reopen(attemptId)));
+    assert.deepEqual(calls, []);
+    assert.deepEqual(badCalls, []);
     assert.equal(await db.shopOrderItem.count({ where: { productId: product.id } }), fixtures.length);
     assert.equal((await db.product.findUniqueOrThrow({ where: { id: product.id } })).stock, product.stock);
   } finally {

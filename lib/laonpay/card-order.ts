@@ -12,10 +12,13 @@ import {
 import {
   createCardOrder,
   getCardOrder,
+  getCardResume,
   isLaonpayCardConfigured,
+  resumeCardOrder,
   type CardOrderRequest,
   type CardOrderResult,
 } from "./card-client";
+import { isCardAttemptId } from "./card-id";
 
 const UNKNOWN = { status: "UNKNOWN" } as const;
 const EXPIRY_GRACE_MS = 5 * 60_000;
@@ -171,14 +174,53 @@ async function applyResult(
   });
 }
 
-type CardOperation = "CREATE" | "CONTINUE" | "CHECK" | "SCHEDULED";
-type CardOutcome = CardSync & { checkoutUrl?: string };
+type CardOperation = "CREATE" | "CONTINUE" | "CHECK" | "SCHEDULED" | "INSPECT" | { attemptId: string };
+type CardInspection = CardSync & { attemptId?: string; nextCheckAt?: string | null };
+type CardOutcome = CardInspection & { checkoutUrl?: string };
+
+// 일반 조회, 출고 확인, 자동 대사는 결제 시도를 교체할 수 없다.
+// 구매자의 화면 조회와 명시적인 클릭만 이 경로에 진입한다.
+async function checkAttempt(
+  userId: string, order: Order, input: CardOrderRequest, mode: "INSPECT" | { attemptId: string },
+): Promise<CardOutcome> {
+  const expires = Date.parse(input.expiresAt);
+  if (!isLaonpayCardConfigured() || Date.now() >= expires) return { status: "PENDING" };
+  const decision = await getCardResume(input);
+  if (!decision.ok) return UNKNOWN;
+  const { status, attemptId, nextCheckAt } = decision.data;
+
+  // 외부 조회 도중 원장 변경·취소·만료가 생겼으면 버튼과 재개 요청 모두 차단한다.
+  const current = await prisma.shopOrder.findFirst({
+    where: { id: order.id, userId, ...pendingSnapshot(order) }, select: orderSelect,
+  });
+  if (!current || !pending(current) || !matchesRequest(current, input) ||
+    Date.now() >= expires || !isLaonpayCardConfigured()) return UNKNOWN;
+  if (status === "BLOCKED") return { status: "PENDING", nextCheckAt };
+  if (!isCardAttemptId(attemptId) || (mode !== "INSPECT" && mode.attemptId !== attemptId)) return UNKNOWN;
+  if (mode === "INSPECT") return { status: "PENDING", attemptId };
+
+  // 원격 승인 잠금과 구창 무효화는 라온페이에서 한 번에 처리한다.
+  // 클릭 당시 ID를 재사용한다. 뒤늦게 다른 시도가 생겨도 대체하지 않는다.
+  const result = await resumeCardOrder(input, mode.attemptId);
+  if (result.ok && result.data.status === "READY" && result.data.checkoutUrl) {
+    const state = await applyResult(userId, input, result.data, order);
+    return state.status === "READY" ? { ...state, checkoutUrl: result.data.checkoutUrl } : state;
+  }
+  // 타임아웃·충돌 뒤에는 재전송하거나 v1 URL을 대신 열지 않는다.
+  // 승인·취소는 확정 증빙을 우선하고 나머지는 원거래 GET으로만 대조한다.
+  const final = result.ok && (result.data.status === "PAID" || result.data.status === "CANCELED")
+    ? result : await getCardOrder(order.id);
+  if (!final.ok || final.data.status === "READY") return UNKNOWN;
+  return applyResult(userId, input, final.data, final.data.status === "FAILED" ? order : undefined);
+}
 
 async function reconcile(orderId: string, userId: string, mode: CardOperation): Promise<CardOutcome> {
   if (!isLaonpayCardOrder(orderId) || !userId) return UNKNOWN;
   const scheduled = mode === "SCHEDULED";
+  const resuming = typeof mode === "object";
+  if (resuming && (!isCardAttemptId(mode.attemptId) || !isLaonpayCardConfigured())) return UNKNOWN;
   const order = await prisma.shopOrder.findFirst({
-    where: { id: orderId, userId, ...(scheduled && awaitingCard) }, select: orderSelect,
+    where: { id: orderId, userId, ...((scheduled || resuming) && awaitingCard) }, select: orderSelect,
   });
   if (!order || !matchesTotal(order)) return UNKNOWN;
   if (order.status === "CANCELED" || order.status === "FAILED") return { status: order.status };
@@ -186,6 +228,7 @@ async function reconcile(orderId: string, userId: string, mode: CardOperation): 
 
   const input = requestFor(order);
   const expires = Date.parse(input.expiresAt);
+  if (resuming && (!pending(order) || Date.now() >= expires)) return UNKNOWN;
   if (scheduled && (Date.now() < expires || !/^LP[A-F0-9]{30}$/.test(order.moid))) return UNKNOWN;
   const mayOpen = (mode === "CREATE" || mode === "CONTINUE") &&
     pending(order) && isLaonpayCardConfigured() && Date.now() < expires;
@@ -195,14 +238,14 @@ async function reconcile(orderId: string, userId: string, mode: CardOperation): 
     : await getCardOrder(orderId);
   if (!response.ok && response.httpStatus === 404 && response.errorCode === "CARD_ORDER_NOT_FOUND" && pending(order)) {
     // GET 도중 승인·취소가 반영되거나 링크가 만료될 수 있다. 처음 계산한 mayOpen을 재사용하지 않는다.
-    if (mode === "CREATE" || !isLaonpayCardConfigured()) return UNKNOWN;
+    if (mode === "CREATE" || resuming || !isLaonpayCardConfigured()) return UNKNOWN;
     const current = await prisma.shopOrder.findFirst({
       where: { id: orderId, userId, ...pendingSnapshot(order) }, select: orderSelect,
     });
     if (!current || !pending(current) || !matchesRequest(current, input)) return UNKNOWN;
     const now = Date.now();
     if (now < expires) {
-      if (mode === "CHECK") return { status: "NOT_CREATED" };
+      if (mode === "CHECK" || mode === "INSPECT") return { status: "NOT_CREATED" };
       if (mode !== "CONTINUE" || !mayOpen) return UNKNOWN;
     } else {
       if (now < expires + EXPIRY_GRACE_MS) return UNKNOWN;
@@ -223,8 +266,11 @@ async function reconcile(orderId: string, userId: string, mode: CardOperation): 
   }
   // 취소 대사는 기존 권한과 원승인 확인 절차를 거친다.
   if (scheduled && response.data.status !== "FAILED" && response.data.status !== "PAID") return UNKNOWN;
-  const needsReservation = scheduled || response.data.status === "READY" || response.data.status === "FAILED";
+  if (resuming && response.data.status === "READY") return UNKNOWN;
+  const inspectPending = (mode === "INSPECT" || resuming) && response.data.status === "PENDING";
+  const needsReservation = scheduled || inspectPending || response.data.status === "READY" || response.data.status === "FAILED";
   const state = await applyResult(userId, input, response.data, needsReservation ? order : undefined);
+  if ((mode === "INSPECT" || resuming) && state.status === "PENDING") return checkAttempt(userId, order, input, mode);
   if (mayOpen && state.status === "READY" && response.data.checkoutUrl) {
     return { status: "READY", checkoutUrl: response.data.checkoutUrl };
   }
@@ -233,6 +279,15 @@ async function reconcile(orderId: string, userId: string, mode: CardOperation): 
 
 export function syncCardOrder(orderId: string, userId: string): Promise<CardSync> {
   return reconcile(orderId, userId, "CHECK").catch(() => UNKNOWN);
+}
+
+export function inspectCardOrder(orderId: string, userId: string): Promise<CardInspection> {
+  return reconcile(orderId, userId, "INSPECT").catch(() => UNKNOWN);
+}
+
+export async function resumeCardCheckout(orderId: string, userId: string, attemptId: string): Promise<string> {
+  const state: CardOutcome = await reconcile(orderId, userId, { attemptId }).catch(() => UNKNOWN);
+  return state.checkoutUrl ?? cardStatusPath(orderId, state);
 }
 
 export async function reconcileExpiredReservations() {
